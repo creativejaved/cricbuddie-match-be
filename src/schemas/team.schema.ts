@@ -46,6 +46,15 @@ export class Team {
   @Prop({ type: String, default: null })
   logoUrl?: string | null;
 
+  @Prop({ type: String, default: null })
+  logoKey?: string | null;
+
+  @Prop({ type: String, default: null })
+  bannerUrl?: string | null;
+
+  @Prop({ type: String, default: null })
+  bannerKey?: string | null;
+
   @Prop({ type: String, trim: true, default: null })
   city?: string | null;
 

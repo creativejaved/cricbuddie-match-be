@@ -1,10 +1,11 @@
-import { Module } from '@nestjs/common';
+import { forwardRef, Module } from '@nestjs/common';
 import { MongooseModule } from '@nestjs/mongoose';
 import { Match, MatchSchema } from '../../schemas/match.schema';
 import { Inning, InningSchema } from '../../schemas/inning.schema';
 import { Ball, BallSchema } from '../../schemas/ball.schema';
 import { Team, TeamSchema } from '../../schemas/team.schema';
 import { TeamMember, TeamMemberSchema } from '../../schemas/team-member.schema';
+import { TournamentsModule } from '../tournaments/tournaments.module';
 import { MatchesController } from './matches.controller';
 import { MatchesService } from './matches.service';
 
@@ -17,6 +18,7 @@ import { MatchesService } from './matches.service';
       { name: Team.name, schema: TeamSchema },
       { name: TeamMember.name, schema: TeamMemberSchema },
     ]),
+    forwardRef(() => TournamentsModule),
   ],
   controllers: [MatchesController],
   providers: [MatchesService],

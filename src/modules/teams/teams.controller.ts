@@ -25,6 +25,7 @@ import { AddMemberDto } from './dto/add-member.dto';
 import { RespondInvitationDto } from './dto/respond-invitation.dto';
 import { RespondRequestDto } from './dto/respond-request.dto';
 import { QueryTeamMembersDto } from './dto/query-team-members.dto';
+import { QueryTeamsDto } from './dto/query-teams.dto';
 import { UpdateMemberRoleDto } from './dto/update-member-role.dto';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { OptionalJwtAuthGuard } from '../../common/guards/optional-jwt-auth.guard';
@@ -52,6 +53,17 @@ export class TeamsController {
   }
 
   /**
+   * 1b. Public search/list of active teams
+   */
+  @Get()
+  @ApiOperation({
+    summary: 'Search active teams by name, shortName, or city',
+  })
+  searchTeams(@Query() query: QueryTeamsDto) {
+    return this.teamsService.searchTeams(query);
+  }
+
+  /**
    * 2. Get active teams and pending invitations for the authenticated user
    */
   @Get('my')
@@ -62,6 +74,18 @@ export class TeamsController {
   })
   getMyTeams(@CurrentUser('userId') userId: string) {
     return this.teamsService.getMyTeams(userId);
+  }
+
+  /**
+   * 2b. Get active teams for any public player userId
+   */
+  @Get('player/:userId')
+  @ApiOperation({
+    summary: 'Get active teams and squad roles for a player by userId',
+  })
+  @ApiParam({ name: 'userId', example: '672000000000000000000010' })
+  getPlayerTeams(@Param('userId', ObjectIdValidationPipe) userId: string) {
+    return this.teamsService.getPlayerTeams(userId);
   }
 
   /**

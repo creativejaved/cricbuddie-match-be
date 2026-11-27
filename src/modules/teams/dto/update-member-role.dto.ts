@@ -1,15 +1,27 @@
-import { ApiProperty } from '@nestjs/swagger';
-import { IsEnum, IsNotEmpty } from 'class-validator';
-import { SquadRole } from '../../../schemas/team-member.schema';
+import { ApiPropertyOptional } from '@nestjs/swagger';
+import { IsArray, IsEnum, IsOptional } from 'class-validator';
+import { PlayingRole, SquadRole } from '../../../schemas/team-member.schema';
 
 export class UpdateMemberRoleDto {
-  @ApiProperty({
+  @ApiPropertyOptional({
     enum: SquadRole,
     description:
-      'Role to assign to member (ADMIN, CAPTAIN, VICE_CAPTAIN, PLAYER)',
+      'Squad leadership role to assign to member (ADMIN, CAPTAIN, VICE_CAPTAIN, PLAYER)',
     example: SquadRole.CAPTAIN,
   })
+  @IsOptional()
   @IsEnum(SquadRole)
-  @IsNotEmpty()
-  squadRole: SquadRole;
+  squadRole?: SquadRole;
+
+  @ApiPropertyOptional({
+    enum: PlayingRole,
+    isArray: true,
+    description:
+      'Cricket playing role tags for this team (WICKET_KEEPER, BATTER, BOWLER, ALL_ROUNDER)',
+    example: [PlayingRole.WICKET_KEEPER, PlayingRole.BATTER],
+  })
+  @IsOptional()
+  @IsArray()
+  @IsEnum(PlayingRole, { each: true })
+  playingRoles?: PlayingRole[];
 }

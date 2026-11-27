@@ -9,6 +9,7 @@ import {
   Matches,
   MaxLength,
   MinLength,
+  ValidateIf,
 } from 'class-validator';
 import { TeamJoinPolicy } from '../../../schemas/team.schema';
 
@@ -38,10 +39,39 @@ export class UpdateTeamDto {
 
   @ApiPropertyOptional({
     example: 'https://cdn.cricbuddie.com/logos/rcb-new.png',
+    description: 'Team logo URL or null to clear',
   })
   @IsOptional()
+  @ValidateIf((o, v) => v !== null)
   @IsString()
-  logoUrl?: string;
+  logoUrl?: string | null;
+
+  @ApiPropertyOptional({
+    example: 'teams/672000000000000000000010/1700000000000-new-logo.png',
+    description: 'S3 key for team logo or null to clear',
+  })
+  @IsOptional()
+  @ValidateIf((o, v) => v !== null)
+  @IsString()
+  logoKey?: string | null;
+
+  @ApiPropertyOptional({
+    example: 'https://cdn.cricbuddie.com/banners/rcb-new.png',
+    description: 'Team banner image URL or null to clear',
+  })
+  @IsOptional()
+  @ValidateIf((o, v) => v !== null)
+  @IsString()
+  bannerUrl?: string | null;
+
+  @ApiPropertyOptional({
+    example: 'teams/672000000000000000000010/1700000000000-new-banner.png',
+    description: 'S3 key for team banner image or null to clear',
+  })
+  @IsOptional()
+  @ValidateIf((o, v) => v !== null)
+  @IsString()
+  bannerKey?: string | null;
 
   @ApiPropertyOptional({ enum: TeamJoinPolicy })
   @IsOptional()

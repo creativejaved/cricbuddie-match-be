@@ -7,6 +7,8 @@ import { IdentityClientModule } from './modules/identity-client/identity-client.
 import { TeamsModule } from './modules/teams/teams.module';
 import { MatchesModule } from './modules/matches/matches.module';
 import { ScoringModule } from './modules/scoring/scoring.module';
+import { TournamentsModule } from './modules/tournaments/tournaments.module';
+import { MediaModule } from './modules/media/media.module';
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
 
@@ -26,9 +28,11 @@ import { AppService } from './app.service';
     }),
     PassportModule.register({ defaultStrategy: 'jwt' }),
     IdentityClientModule,
+    MediaModule,
     TeamsModule,
     MatchesModule,
     ScoringModule,
+    TournamentsModule,
   ],
   controllers: [AppController],
   providers: [AppService, JwtStrategy],

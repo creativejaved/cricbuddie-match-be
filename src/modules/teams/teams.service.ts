@@ -18,6 +18,7 @@ import {
   TeamMemberDocument,
 } from '../../schemas/team-member.schema';
 import { IdentityClientService } from '../identity-client/identity-client.service';
+import { S3Service } from '../media/s3.service';
 import { CreateTeamDto } from './dto/create-team.dto';
 import { UpdateTeamDto } from './dto/update-team.dto';
 import { AddMemberDto } from './dto/add-member.dto';
@@ -30,6 +31,7 @@ import {
   QueryRosterStatus,
   QueryTeamMembersDto,
 } from './dto/query-team-members.dto';
+import { QueryTeamsDto } from './dto/query-teams.dto';
 import { UpdateMemberRoleDto } from './dto/update-member-role.dto';
 
 @Injectable()
@@ -44,6 +46,7 @@ export class TeamsService {
     private readonly teamMemberModel: Model<TeamMemberDocument>,
     private readonly identityClientService: IdentityClientService,
     private readonly configService: ConfigService,
+    private readonly s3Service: S3Service,
   ) {
     this.webAppUrl =
       this.configService.get<string>('WEB_APP_URL') || 'http://localhost:5173';
@@ -99,6 +102,23 @@ export class TeamsService {
   }
 
   /**
+   * Check whether a user is an active Team Captain for this squad
+   */
+  private async isCaptainInTeam(
+    teamId: Types.ObjectId,
+    userId: string,
+  ): Promise<boolean> {
+    if (!Types.ObjectId.isValid(userId)) return false;
+    const captainMembership = await this.teamMemberModel.exists({
+      teamId,
+      userId: new Types.ObjectId(userId),
+      status: MembershipStatus.ACTIVE,
+      squadRole: SquadRole.CAPTAIN,
+    });
+    return Boolean(captainMembership);
+  }
+
+  /**
    * Helper to find squad member by membership _id with fallback to userId
    */
   public async findMemberByIdentifier(
@@ -144,6 +164,9 @@ export class TeamsService {
       shortName: dto.shortName.trim().toUpperCase(),
       city: dto.city ? dto.city.trim() : null,
       logoUrl: dto.logoUrl || null,
+      logoKey: dto.logoKey || null,
+      bannerUrl: dto.bannerUrl || null,
+      bannerKey: dto.bannerKey || null,
       ownerId: ownerObjectId,
       adminIds: [ownerObjectId],
       joinPolicy: dto.joinPolicy || TeamJoinPolicy.APPROVAL,
@@ -184,7 +207,58 @@ export class TeamsService {
   }
 
   /**
-   * 2. Get active teams and pending player invites for the authenticated user
+   * Public search/listing of active teams by name, shortName, or city
+   */
+  async searchTeams(query: QueryTeamsDto) {
+    const filter: Record<string, any> = { isActive: true };
+    const andConditions: Record<string, any>[] = [];
+
+    if (query.city && query.city.trim()) {
+      const cityEsc = query.city
+        .trim()
+        .replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      andConditions.push({ city: new RegExp(cityEsc, 'i') });
+    }
+
+    if (query.search && query.search.trim()) {
+      const searchEsc = query.search
+        .trim()
+        .replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const regex = new RegExp(searchEsc, 'i');
+      andConditions.push({
+        $or: [{ name: regex }, { shortName: regex }, { city: regex }],
+      });
+    }
+
+    if (andConditions.length > 0) {
+      filter.$and = andConditions;
+    }
+
+    const page = query.page && query.page > 0 ? query.page : 1;
+    const limit = query.limit && query.limit > 0 ? query.limit : 20;
+    const skip = (page - 1) * limit;
+
+    const [items, total] = await Promise.all([
+      this.teamModel
+        .find(filter)
+        .sort({ activeMemberCount: -1, createdAt: -1 })
+        .skip(skip)
+        .limit(limit)
+        .lean(),
+      this.teamModel.countDocuments(filter),
+    ]);
+
+    return {
+      items,
+      total,
+      page,
+      limit,
+      totalPages: Math.ceil(total / limit),
+    };
+  }
+
+  /**
+   * 2. Get active teams, received player invites, and outgoing join requests for the authenticated user
    */
   async getMyTeams(userId: string) {
     const userObjectId = new Types.ObjectId(userId);
@@ -193,20 +267,52 @@ export class TeamsService {
       .find({
         userId: userObjectId,
         status: {
-          $in: [MembershipStatus.ACTIVE, MembershipStatus.PENDING_PLAYER],
+          $in: [
+            MembershipStatus.ACTIVE,
+            MembershipStatus.PENDING_PLAYER,
+            MembershipStatus.PENDING_ADMIN,
+          ],
         },
       })
       .populate('teamId')
       .lean();
 
+    const inviterIds = Array.from(
+      new Set(
+        memberships
+          .filter(
+            (m) => m.status === MembershipStatus.PENDING_PLAYER && m.invitedBy,
+          )
+          .map((m) => m.invitedBy!.toString()),
+      ),
+    );
+
+    let inviterSnapshots: Record<string, { fullName?: string }> = {};
+    if (inviterIds.length > 0) {
+      try {
+        inviterSnapshots =
+          await this.identityClientService.getBatchSnapshots(inviterIds);
+      } catch {
+        // Non-fatal fallback if identity service is temporarily unreachable
+      }
+    }
+
     const activeTeams: Array<Record<string, any>> = [];
     const pendingInvites: Array<Record<string, any>> = [];
+    const sentRequests: Array<Record<string, any>> = [];
 
     for (const membership of memberships) {
       const team = membership.teamId as unknown as TeamDocument;
       if (!team || team.isActive === false) {
         continue;
       }
+
+      const inviterIdStr = membership.invitedBy
+        ? membership.invitedBy.toString()
+        : null;
+      const invitedByName = inviterIdStr
+        ? inviterSnapshots[inviterIdStr]?.fullName || null
+        : null;
 
       const item = {
         membershipId: membership._id,
@@ -215,6 +321,7 @@ export class TeamsService {
         joinedAt: membership.joinedAt,
         source: membership.source,
         invitedBy: membership.invitedBy,
+        invitedByName,
         team: {
           id: team._id,
           name: team.name,
@@ -230,14 +337,17 @@ export class TeamsService {
 
       if (membership.status === MembershipStatus.ACTIVE) {
         activeTeams.push(item);
-      } else {
+      } else if (membership.status === MembershipStatus.PENDING_PLAYER) {
         pendingInvites.push(item);
+      } else if (membership.status === MembershipStatus.PENDING_ADMIN) {
+        sentRequests.push(item);
       }
     }
 
     return {
       activeTeams,
       pendingInvites,
+      sentRequests,
     };
   }
 
@@ -289,7 +399,8 @@ export class TeamsService {
         team as unknown as TeamDocument,
         currentUserId,
       );
-      isAuthorizedAdmin = isAuthorized;
+      isAuthorizedAdmin =
+        isAuthorized || foundMembership?.squadRole === SquadRole.CAPTAIN;
     }
 
     let rosterCounts:
@@ -364,9 +475,11 @@ export class TeamsService {
         team as unknown as TeamDocument,
         requesterUserId,
       );
-      if (!isAuthorized) {
+      const isCaptain =
+        !isAuthorized && (await this.isCaptainInTeam(team._id, requesterUserId));
+      if (!isAuthorized && !isCaptain) {
         throw new ForbiddenException(
-          'Only team owner or administrators can view pending rosters',
+          'Only team owner, administrators, or captains can view pending rosters',
         );
       }
     }
@@ -419,12 +532,18 @@ export class TeamsService {
       );
     }
 
+    const oldLogoKey = team.logoKey;
+    const oldBannerKey = team.bannerKey;
+
     // Update basic team information
     if (dto.name !== undefined) team.name = dto.name.trim();
     if (dto.shortName !== undefined)
       team.shortName = dto.shortName.trim().toUpperCase();
     if (dto.city !== undefined) team.city = dto.city ? dto.city.trim() : null;
     if (dto.logoUrl !== undefined) team.logoUrl = dto.logoUrl;
+    if (dto.logoKey !== undefined) team.logoKey = dto.logoKey;
+    if (dto.bannerUrl !== undefined) team.bannerUrl = dto.bannerUrl;
+    if (dto.bannerKey !== undefined) team.bannerKey = dto.bannerKey;
     if (dto.joinPolicy !== undefined) team.joinPolicy = dto.joinPolicy;
     if (dto.isInviteActive !== undefined)
       team.isInviteActive = dto.isInviteActive;
@@ -545,9 +664,33 @@ export class TeamsService {
 
     await team.save();
 
+    // Safe S3 replacement cleanup: delete old assets if keys were updated or cleared
+    if (
+      dto.logoKey !== undefined &&
+      oldLogoKey &&
+      oldLogoKey !== dto.logoKey
+    ) {
+      await this.s3Service.deleteObject(oldLogoKey);
+    }
+
+    if (
+      dto.bannerKey !== undefined &&
+      oldBannerKey &&
+      oldBannerKey !== dto.bannerKey
+    ) {
+      await this.s3Service.deleteObject(oldBannerKey);
+    }
+
     return Object.assign(team.toObject(), {
       inviteUrl: this.buildInviteUrl(team.inviteCode),
     });
+  }
+
+  /**
+   * Alias for updateTeam to provide uniform service interface
+   */
+  async update(teamId: string, userId: string, dto: UpdateTeamDto) {
+    return this.updateTeam(teamId, userId, dto);
   }
 
   /**
@@ -586,9 +729,12 @@ export class TeamsService {
       team,
       requesterUserId,
     );
-    if (!isAuthorized) {
+    const isCaptain =
+      !isAuthorized && (await this.isCaptainInTeam(team._id, requesterUserId));
+
+    if (!isAuthorized && !isCaptain) {
       throw new ForbiddenException(
-        'Only team owner or administrators can update member roles',
+        'Only team owner, administrators, or captains can update member roles',
       );
     }
 
@@ -606,15 +752,16 @@ export class TeamsService {
       );
     }
 
-    if (
+    const isTargetOwner =
       targetMember.squadRole === SquadRole.OWNER ||
-      team.ownerId.equals(targetMember.userId)
-    ) {
+      team.ownerId.equals(targetMember.userId);
+
+    if (isTargetOwner && dto.squadRole !== undefined) {
       throw new BadRequestException('Cannot modify the team owner role');
     }
 
-    // Admin cannot modify other admins or promote to admin
-    if (!isOwner) {
+    // Admin/Captain cannot modify other admins or promote to admin
+    if (!isOwner && dto.squadRole !== undefined) {
       if (targetMember.squadRole === SquadRole.ADMIN) {
         throw new ForbiddenException(
           'Administrators cannot modify roles of other administrators',
@@ -627,45 +774,52 @@ export class TeamsService {
       }
     }
 
-    // Demote existing Captain if new role is Captain
-    if (dto.squadRole === SquadRole.CAPTAIN) {
-      await this.teamMemberModel.updateMany(
-        {
-          teamId: team._id,
-          squadRole: SquadRole.CAPTAIN,
-          _id: { $ne: targetMember._id },
-          userId: { $ne: team.ownerId },
-        },
-        { $set: { squadRole: SquadRole.PLAYER } },
-      );
+    if (dto.squadRole !== undefined && !isTargetOwner) {
+      // Demote existing Captain if new role is Captain
+      if (dto.squadRole === SquadRole.CAPTAIN) {
+        await this.teamMemberModel.updateMany(
+          {
+            teamId: team._id,
+            squadRole: SquadRole.CAPTAIN,
+            _id: { $ne: targetMember._id },
+            userId: { $ne: team.ownerId },
+          },
+          { $set: { squadRole: SquadRole.PLAYER } },
+        );
+      }
+
+      // Demote existing Vice-Captain if new role is Vice-Captain
+      if (dto.squadRole === SquadRole.VICE_CAPTAIN) {
+        await this.teamMemberModel.updateMany(
+          {
+            teamId: team._id,
+            squadRole: SquadRole.VICE_CAPTAIN,
+            _id: { $ne: targetMember._id },
+            userId: { $ne: team.ownerId },
+          },
+          { $set: { squadRole: SquadRole.PLAYER } },
+        );
+      }
+
+      targetMember.squadRole = dto.squadRole;
+
+      // Sync team.adminIds
+      if (dto.squadRole === SquadRole.ADMIN) {
+        await this.teamModel.findByIdAndUpdate(team._id, {
+          $addToSet: { adminIds: targetMember.userId },
+        });
+      } else {
+        await this.teamModel.findByIdAndUpdate(team._id, {
+          $pull: { adminIds: targetMember.userId },
+        });
+      }
     }
 
-    // Demote existing Vice-Captain if new role is Vice-Captain
-    if (dto.squadRole === SquadRole.VICE_CAPTAIN) {
-      await this.teamMemberModel.updateMany(
-        {
-          teamId: team._id,
-          squadRole: SquadRole.VICE_CAPTAIN,
-          _id: { $ne: targetMember._id },
-          userId: { $ne: team.ownerId },
-        },
-        { $set: { squadRole: SquadRole.PLAYER } },
-      );
+    if (dto.playingRoles !== undefined) {
+      targetMember.playingRoles = dto.playingRoles;
     }
 
-    targetMember.squadRole = dto.squadRole;
     await targetMember.save();
-
-    // Sync team.adminIds
-    if (dto.squadRole === SquadRole.ADMIN) {
-      await this.teamModel.findByIdAndUpdate(team._id, {
-        $addToSet: { adminIds: targetMember.userId },
-      });
-    } else {
-      await this.teamModel.findByIdAndUpdate(team._id, {
-        $pull: { adminIds: targetMember.userId },
-      });
-    }
 
     return targetMember;
   }
@@ -723,9 +877,11 @@ export class TeamsService {
     }
 
     const { isAuthorized } = this.isOwnerOrAdmin(team, requesterUserId);
-    if (!isAuthorized) {
+    const isCaptain =
+      !isAuthorized && (await this.isCaptainInTeam(team._id, requesterUserId));
+    if (!isAuthorized && !isCaptain) {
       throw new ForbiddenException(
-        'Only team owner or administrators can add members',
+        'Only team owner, administrators, or captains can add members',
       );
     }
 
@@ -1015,9 +1171,11 @@ export class TeamsService {
     }
 
     const { isAuthorized } = this.isOwnerOrAdmin(team, userId);
-    if (!isAuthorized) {
+    const isCaptain =
+      !isAuthorized && (await this.isCaptainInTeam(team._id, userId));
+    if (!isAuthorized && !isCaptain) {
       throw new ForbiddenException(
-        'Only team owner or administrators can review join requests',
+        'Only team owner, administrators, or captains can review join requests',
       );
     }
 
@@ -1056,9 +1214,11 @@ export class TeamsService {
     }
 
     const { isAuthorized } = this.isOwnerOrAdmin(team, userId);
-    if (!isAuthorized) {
+    const isCaptain =
+      !isAuthorized && (await this.isCaptainInTeam(team._id, userId));
+    if (!isAuthorized && !isCaptain) {
       throw new ForbiddenException(
-        'Only team owner or administrators can respond to join requests',
+        'Only team owner, administrators, or captains can respond to join requests',
       );
     }
 
@@ -1132,7 +1292,13 @@ export class TeamsService {
     const { isOwner: requesterIsOwner, isAdmin: requesterIsAdmin } =
       this.isOwnerOrAdmin(team, requesterUserId);
 
-    if (!isSelf && !requesterIsOwner && !requesterIsAdmin) {
+    const requesterIsCaptain =
+      !isSelf &&
+      !requesterIsOwner &&
+      !requesterIsAdmin &&
+      (await this.isCaptainInTeam(team._id, requesterUserId));
+
+    if (!isSelf && !requesterIsOwner && !requesterIsAdmin && !requesterIsCaptain) {
       throw new ForbiddenException(
         'You do not have permission to remove members or cancel invitations for this team',
       );
@@ -1148,8 +1314,8 @@ export class TeamsService {
       );
     }
 
-    // An admin cannot remove another admin or the owner
-    if (!isSelf && !requesterIsOwner && requesterIsAdmin) {
+    // An admin or captain cannot remove an admin or the owner
+    if (!isSelf && !requesterIsOwner && (requesterIsAdmin || requesterIsCaptain)) {
       const targetIsAdmin =
         team.adminIds.some((id) => id.equals(membership.userId)) ||
         membership.squadRole === SquadRole.ADMIN;
@@ -1192,5 +1358,53 @@ export class TeamsService {
     }
 
     return { message };
+  }
+
+  /**
+   * Get active teams and squad roles for any player by userId
+   */
+  async getPlayerTeams(userId: string) {
+    if (!Types.ObjectId.isValid(userId)) {
+      throw new BadRequestException('Invalid user ID format');
+    }
+
+    const userObjectId = new Types.ObjectId(userId);
+
+    const memberships = await this.teamMemberModel
+      .find({
+        userId: userObjectId,
+        status: MembershipStatus.ACTIVE,
+      })
+      .sort({ joinedAt: -1, createdAt: -1 })
+      .populate('teamId')
+      .lean();
+
+    const items: Array<Record<string, any>> = [];
+    for (const membership of memberships) {
+      const team = membership.teamId as unknown as TeamDocument;
+      if (!team || team.isActive === false) continue;
+
+      items.push({
+        membershipId: membership._id,
+        squadRole: membership.squadRole,
+        playingRoles: membership.playingRoles || [],
+        joinedAt: membership.joinedAt,
+        team: {
+          _id: team._id,
+          id: team._id,
+          name: team.name,
+          shortName: team.shortName,
+          city: team.city,
+          logoUrl: team.logoUrl,
+          activeMemberCount: team.activeMemberCount,
+          stats: team.stats,
+        },
+      });
+    }
+
+    return {
+      items,
+      total: items.length,
+    };
   }
 }

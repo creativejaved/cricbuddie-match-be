@@ -157,6 +157,34 @@ export class MatchResult {
 
 export const MatchResultSchema = SchemaFactory.createForClass(MatchResult);
 
+export enum TournamentStage {
+  GROUP = 'GROUP',
+  QUARTER_FINAL = 'QUARTER_FINAL',
+  SEMI_FINAL = 'SEMI_FINAL',
+  FINAL = 'FINAL',
+  ELIMINATOR = 'ELIMINATOR',
+  QUALIFIER = 'QUALIFIER',
+}
+
+@Schema({ _id: false })
+export class MatchTournamentMeta {
+  @Prop({
+    type: String,
+    enum: Object.values(TournamentStage),
+    default: null,
+  })
+  stage?: TournamentStage | null;
+
+  @Prop({ type: String, default: null, trim: true })
+  groupName?: string | null;
+
+  @Prop({ type: Number, default: null })
+  matchNumber?: number | null;
+}
+
+export const MatchTournamentMetaSchema =
+  SchemaFactory.createForClass(MatchTournamentMeta);
+
 @Schema({ timestamps: true })
 export class Match {
   @Prop({
@@ -165,6 +193,9 @@ export class Match {
     index: true,
   })
   tournamentId?: Types.ObjectId | null;
+
+  @Prop({ type: MatchTournamentMetaSchema, default: null })
+  tournamentMeta?: MatchTournamentMeta | null;
 
   @Prop({
     type: String,

@@ -17,6 +17,7 @@ import {
   TeamMember,
 } from '../../schemas/team-member.schema';
 import { IdentityClientService } from '../identity-client/identity-client.service';
+import { S3Service } from '../media/s3.service';
 import { InvitationAction } from './dto/respond-invitation.dto';
 import { RequestAction } from './dto/respond-request.dto';
 import { QueryRosterStatus } from './dto/query-team-members.dto';
@@ -24,6 +25,11 @@ import { QueryRosterStatus } from './dto/query-team-members.dto';
 describe('TeamsService', () => {
   let service: TeamsService;
   let identityClientService: IdentityClientService;
+
+  const mockS3Service = {
+    generatePresignedUploadUrl: jest.fn(),
+    deleteObject: jest.fn<any>().mockResolvedValue(undefined),
+  };
 
   const mockTeamModel: any = jest.fn();
   const mockTeamMemberModel: any = jest.fn();
@@ -62,6 +68,7 @@ describe('TeamsService', () => {
   };
 
   beforeEach(async () => {
+    mockS3Service.deleteObject = jest.fn<any>().mockResolvedValue(undefined);
     mockTeamModel.findOne = jest.fn();
     mockTeamModel.findByIdAndUpdate = jest.fn().mockResolvedValue(true);
     mockTeamMemberModel.find = jest.fn();
@@ -98,6 +105,10 @@ describe('TeamsService', () => {
               return null;
             }),
           },
+        },
+        {
+          provide: S3Service,
+          useValue: mockS3Service,
         },
       ],
     }).compile();
@@ -250,6 +261,66 @@ describe('TeamsService', () => {
       await expect(service.getTeamById(teamId.toString())).rejects.toThrow(
         NotFoundException,
       );
+    });
+  });
+
+  describe('updateTeam', () => {
+    it('should update team and delete old S3 logo and banner if replaced', async () => {
+      const existingTeam = {
+        ...mockTeamDoc,
+        logoKey: 'teams/team1/old-logo.png',
+        bannerKey: 'teams/team1/old-banner.png',
+        save: jest.fn<any>().mockResolvedValue(true),
+        toObject: jest.fn<any>().mockReturnValue({ ...mockTeamDoc }),
+      };
+      mockTeamModel.findOne = jest.fn().mockResolvedValue(existingTeam);
+
+      await service.updateTeam(teamId.toString(), ownerId.toString(), {
+        name: 'New Name',
+        logoUrl: 'https://new-logo.png',
+        logoKey: 'teams/team1/new-logo.png',
+        bannerUrl: 'https://new-banner.png',
+        bannerKey: 'teams/team1/new-banner.png',
+      });
+
+      expect(existingTeam.save).toHaveBeenCalled();
+      expect(mockS3Service.deleteObject).toHaveBeenCalledWith('teams/team1/old-logo.png');
+      expect(mockS3Service.deleteObject).toHaveBeenCalledWith('teams/team1/old-banner.png');
+    });
+
+    it('should delete old S3 logo if logoKey is set to null (cleared)', async () => {
+      const existingTeam = {
+        ...mockTeamDoc,
+        logoKey: 'teams/team1/old-logo.png',
+        save: jest.fn<any>().mockResolvedValue(true),
+        toObject: jest.fn<any>().mockReturnValue({ ...mockTeamDoc }),
+      };
+      mockTeamModel.findOne = jest.fn().mockResolvedValue(existingTeam);
+
+      await service.update(teamId.toString(), ownerId.toString(), {
+        logoUrl: null,
+        logoKey: null,
+      });
+
+      expect(existingTeam.save).toHaveBeenCalled();
+      expect(mockS3Service.deleteObject).toHaveBeenCalledWith('teams/team1/old-logo.png');
+    });
+
+    it('should not delete S3 objects if logoKey and bannerKey are omitted', async () => {
+      const existingTeam = {
+        ...mockTeamDoc,
+        logoKey: 'teams/team1/old-logo.png',
+        save: jest.fn<any>().mockResolvedValue(true),
+        toObject: jest.fn<any>().mockReturnValue({ ...mockTeamDoc }),
+      };
+      mockTeamModel.findOne = jest.fn().mockResolvedValue(existingTeam);
+
+      await service.updateTeam(teamId.toString(), ownerId.toString(), {
+        name: 'Updated Name Only',
+      });
+
+      expect(existingTeam.save).toHaveBeenCalled();
+      expect(mockS3Service.deleteObject).not.toHaveBeenCalled();
     });
   });
 

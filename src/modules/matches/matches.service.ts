@@ -1,9 +1,12 @@
 import {
   BadRequestException,
   ForbiddenException,
+  forwardRef,
+  Inject,
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
@@ -32,6 +35,7 @@ import { UpdateMatchOfficialsDto } from './dto/update-match-officials.dto';
 import { AssignScorerDto } from './dto/assign-scorer.dto';
 import { StartMatchDto } from './dto/start-match.dto';
 import { StartNextInningsDto } from './dto/start-next-innings.dto';
+import { TournamentsService } from '../tournaments/tournaments.service';
 
 @Injectable()
 export class MatchesService {
@@ -48,6 +52,9 @@ export class MatchesService {
     private readonly teamModel: Model<TeamDocument>,
     @InjectModel(TeamMember.name)
     private readonly teamMemberModel: Model<TeamMemberDocument>,
+    @Inject(forwardRef(() => TournamentsService))
+    @Optional()
+    private readonly tournamentsService?: TournamentsService,
   ) {}
 
   /**
@@ -1097,6 +1104,19 @@ export class MatchesService {
       ]);
     }
 
+    // Automatically recalculate tournament standings if match belongs to a tournament
+    if (match.tournamentId && this.tournamentsService) {
+      try {
+        await this.tournamentsService.recalculateStandingsForTournament(
+          match.tournamentId,
+        );
+      } catch (err: any) {
+        this.logger.error(
+          `Failed to recalculate standings for tournament ${match.tournamentId.toString()}: ${err?.message}`,
+        );
+      }
+    }
+
     return match;
   }
 
@@ -1189,5 +1209,131 @@ export class MatchesService {
     await match.save();
 
     return match;
+  }
+
+  /**
+   * Get aggregated career batting & match outcome stats for a player
+   */
+  async getPlayerStats(userId: string) {
+    if (!Types.ObjectId.isValid(userId)) {
+      throw new BadRequestException('Invalid user ID format');
+    }
+
+    const playerObjectId = new Types.ObjectId(userId);
+
+    const playedMatches = await this.matchModel
+      .find({
+        status: {
+          $in: [
+            MatchStatus.LIVE,
+            MatchStatus.INNINGS_BREAK,
+            MatchStatus.COMPLETED,
+          ],
+        },
+        $or: [
+          { 'teamA.playingXI.userId': playerObjectId },
+          { 'teamB.playingXI.userId': playerObjectId },
+        ],
+      })
+      .select('_id status teamA teamB result')
+      .lean();
+
+    const matches = playedMatches.length;
+    let won = 0;
+    let loss = 0;
+
+    for (const match of playedMatches) {
+      if (match.status !== MatchStatus.COMPLETED) continue;
+      const winnerId = match.result?.winnerTeamId?.toString();
+      if (!winnerId || match.result?.isTie || match.result?.isNoResult) {
+        continue;
+      }
+
+      const inTeamA = match.teamA?.playingXI?.some(
+        (p) => p.userId?.toString() === userId,
+      );
+      const inTeamB = match.teamB?.playingXI?.some(
+        (p) => p.userId?.toString() === userId,
+      );
+
+      if (inTeamA && !inTeamB) {
+        if (winnerId === match.teamA.teamId.toString()) won += 1;
+        else if (winnerId === match.teamB.teamId.toString()) loss += 1;
+      } else if (inTeamB && !inTeamA) {
+        if (winnerId === match.teamB.teamId.toString()) won += 1;
+        else if (winnerId === match.teamA.teamId.toString()) loss += 1;
+      }
+    }
+
+    let inns = 0;
+    let runs = 0;
+    let ballsFaced = 0;
+    let highest = 0;
+    let dismissals = 0;
+    let fifties = 0;
+    let hundreds = 0;
+    let fours = 0;
+    let sixes = 0;
+    let wickets = 0;
+
+    if (playedMatches.length > 0) {
+      const matchIds = playedMatches.map((m) => m._id);
+      const innings = await this.inningModel
+        .find({
+          matchId: { $in: matchIds },
+          $or: [
+            { 'battingCard.playerId': playerObjectId },
+            { 'bowlingCard.playerId': playerObjectId },
+          ],
+        })
+        .select('battingCard bowlingCard')
+        .lean();
+
+      for (const inning of innings) {
+        for (const batter of inning.battingCard || []) {
+          if (batter.playerId?.toString() !== userId) continue;
+          const bRuns = batter.runs || 0;
+          inns += 1;
+          runs += bRuns;
+          ballsFaced += batter.ballsFaced || 0;
+          fours += batter.fours || 0;
+          sixes += batter.sixes || 0;
+          if (batter.isOut) dismissals += 1;
+          if (bRuns > highest) highest = bRuns;
+          if (bRuns >= 100) hundreds += 1;
+          else if (bRuns >= 50) fifties += 1;
+        }
+
+        for (const bowler of inning.bowlingCard || []) {
+          if (bowler.playerId?.toString() !== userId) continue;
+          wickets += bowler.wickets || 0;
+        }
+      }
+    }
+
+    const sr =
+      ballsFaced > 0 ? Number(((runs / ballsFaced) * 100).toFixed(1)) : 0;
+    const avg =
+      dismissals > 0
+        ? Number((runs / dismissals).toFixed(1))
+        : inns > 0
+          ? Number(runs.toFixed(1))
+          : 0;
+
+    return {
+      matches,
+      inns,
+      runs,
+      highest,
+      sr,
+      avg,
+      fifties,
+      hundreds,
+      fours,
+      sixes,
+      won,
+      loss,
+      wickets,
+    };
   }
 }

@@ -23,6 +23,13 @@ export enum SquadRole {
   PLAYER = 'PLAYER',
 }
 
+export enum PlayingRole {
+  WICKET_KEEPER = 'WICKET_KEEPER',
+  BATTER = 'BATTER',
+  BOWLER = 'BOWLER',
+  ALL_ROUNDER = 'ALL_ROUNDER',
+}
+
 export enum MembershipSource {
   ADMIN_ADD = 'ADMIN_ADD',
   INVITE_LINK = 'INVITE_LINK',
@@ -65,6 +72,13 @@ export class TeamMember {
     default: SquadRole.PLAYER,
   })
   squadRole: SquadRole;
+
+  @Prop({
+    type: [String],
+    enum: Object.values(PlayingRole),
+    default: [],
+  })
+  playingRoles?: PlayingRole[];
 
   @Prop({
     type: String,

@@ -68,6 +68,18 @@ export class MatchesController {
   }
 
   /**
+   * 2b. Get aggregated career batting & match stats for a player
+   */
+  @Get('player/:userId/stats')
+  @ApiOperation({
+    summary: 'Get aggregated career match and batting stats for a player',
+  })
+  @ApiParam({ name: 'userId', example: '672000000000000000000010' })
+  getPlayerStats(@Param('userId', ObjectIdValidationPipe) userId: string) {
+    return this.matchesService.getPlayerStats(userId);
+  }
+
+  /**
    * 3. Get match details with innings scorecards and live delivery timeline
    */
   @Get(':matchId')

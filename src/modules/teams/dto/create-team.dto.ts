@@ -7,6 +7,7 @@ import {
   Matches,
   MaxLength,
   MinLength,
+  ValidateIf,
 } from 'class-validator';
 import { TeamJoinPolicy } from '../../../schemas/team.schema';
 
@@ -42,8 +43,36 @@ export class CreateTeamDto {
     description: 'Team logo URL',
   })
   @IsOptional()
+  @ValidateIf((o, v) => v !== null)
   @IsString()
-  logoUrl?: string;
+  logoUrl?: string | null;
+
+  @ApiPropertyOptional({
+    example: 'teams/672000000000000000000010/1700000000000-uuid.png',
+    description: 'S3 key for team logo',
+  })
+  @IsOptional()
+  @ValidateIf((o, v) => v !== null)
+  @IsString()
+  logoKey?: string | null;
+
+  @ApiPropertyOptional({
+    example: 'https://cdn.cricbuddie.com/banners/rcb.png',
+    description: 'Team banner image URL',
+  })
+  @IsOptional()
+  @ValidateIf((o, v) => v !== null)
+  @IsString()
+  bannerUrl?: string | null;
+
+  @ApiPropertyOptional({
+    example: 'teams/672000000000000000000010/1700000000000-banner.png',
+    description: 'S3 key for team banner image',
+  })
+  @IsOptional()
+  @ValidateIf((o, v) => v !== null)
+  @IsString()
+  bannerKey?: string | null;
 
   @ApiPropertyOptional({
     enum: TeamJoinPolicy,
