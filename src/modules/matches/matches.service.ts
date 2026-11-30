@@ -36,6 +36,8 @@ import { AssignScorerDto } from './dto/assign-scorer.dto';
 import { StartMatchDto } from './dto/start-match.dto';
 import { StartNextInningsDto } from './dto/start-next-innings.dto';
 import { TournamentsService } from '../tournaments/tournaments.service';
+import { NotificationProducerService } from '../notifications-producer/notifications-producer.service';
+import { NotificationType } from '../notifications-producer/notifications-producer.constants';
 
 @Injectable()
 export class MatchesService {
@@ -52,6 +54,7 @@ export class MatchesService {
     private readonly teamModel: Model<TeamDocument>,
     @InjectModel(TeamMember.name)
     private readonly teamMemberModel: Model<TeamMemberDocument>,
+    private readonly notificationProducerService: NotificationProducerService,
     @Inject(forwardRef(() => TournamentsService))
     @Optional()
     private readonly tournamentsService?: TournamentsService,
@@ -68,6 +71,34 @@ export class MatchesService {
     const isActiveScorer =
       match.officials?.activeScorerId?.toString() === userId;
     return isCreator || isScorer || isActiveScorer;
+  }
+
+  /**
+   * Helper to notify playing squad members of both teams when match goes LIVE
+   */
+  private async emitMatchStartNotification(
+    match: MatchDocument,
+    actorId?: string,
+  ): Promise<void> {
+    const playingPlayerIds = [
+      ...(match.teamA.playingXI || []).map((p: any) =>
+        (p.userId || p.playerId)?.toString(),
+      ),
+      ...(match.teamB.playingXI || []).map((p: any) =>
+        (p.userId || p.playerId)?.toString(),
+      ),
+    ].filter(Boolean) as string[];
+
+    await this.notificationProducerService.emitMany(
+      playingPlayerIds,
+      {
+        type: NotificationType.MATCH_START,
+        title: 'Match Live',
+        body: `${match.teamA.name} vs ${match.teamB.name} has started!`,
+        data: { matchId: match._id.toString() },
+      },
+      actorId,
+    );
   }
 
   /**
@@ -159,6 +190,10 @@ export class MatchesService {
     const pitchType = dto.pitchType || PitchType.TURF;
     const venueGround = dto.venue.ground || (dto.venue as any).groundName;
 
+    const venueCityId = dto.venue.cityId?.trim() || dto.cityId?.trim() || null;
+    const venueState = dto.venue.state?.trim() || dto.state?.trim() || null;
+    const venueLocation = dto.venue.location || dto.location || null;
+
     const match = new this.matchModel({
       tournamentId: dto.tournamentId
         ? new Types.ObjectId(dto.tournamentId)
@@ -173,7 +208,13 @@ export class MatchesService {
         ground: venueGround,
         groundName: venueGround,
         city: dto.venue.city,
+        cityId: venueCityId,
+        state: venueState,
+        location: venueLocation,
       },
+      cityId: venueCityId,
+      state: venueState,
+      location: venueLocation,
       scheduledAt: dto.scheduledAt
         ? new Date(dto.scheduledAt)
         : new Date(),
@@ -216,6 +257,41 @@ export class MatchesService {
     });
 
     await match.save();
+
+    // Notify participating teams' owners, admins, and squad members
+    try {
+      const activeMembers = await this.teamMemberModel
+        .find({
+          teamId: { $in: [teamA._id, teamB._id] },
+          status: MembershipStatus.ACTIVE,
+        })
+        .select('userId')
+        .lean();
+
+      const recipientIds = [
+        teamA.ownerId.toString(),
+        ...(teamA.adminIds || []).map((id) => id.toString()),
+        teamB.ownerId.toString(),
+        ...(teamB.adminIds || []).map((id) => id.toString()),
+        ...activeMembers.map((m) => m.userId.toString()),
+      ];
+
+      await this.notificationProducerService.emitMany(
+        recipientIds,
+        {
+          type: NotificationType.ADDED_TO_MATCH,
+          title: 'New Match Scheduled',
+          body: `${teamA.name} vs ${teamB.name}`,
+          data: { matchId: match._id.toString() },
+        },
+        userId,
+      );
+    } catch (err: any) {
+      this.logger.error(
+        `Failed to dispatch ADDED_TO_MATCH notification: ${err?.message}`,
+      );
+    }
+
     return match;
   }
 
@@ -235,8 +311,25 @@ export class MatchesService {
       filter.pitchType = query.pitchType;
     }
 
-    if (query.city) {
-      filter['venue.city'] = new RegExp(query.city.trim(), 'i');
+    const cityId = query.cityId?.trim();
+    const city = query.city?.trim();
+
+    if (cityId) {
+      const cityRegexTarget = city || cityId;
+      const cityRegex = new RegExp(
+        cityRegexTarget.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'),
+        'i',
+      );
+      andConditions.push({
+        $or: [
+          { 'venue.cityId': cityId },
+          { cityId: cityId },
+          { 'venue.city': cityRegex },
+          { city: cityRegex },
+        ],
+      });
+    } else if (city) {
+      filter['venue.city'] = new RegExp(city.trim(), 'i');
     }
 
     if (query.matchType) {
@@ -823,6 +916,8 @@ export class MatchesService {
 
     await Promise.all([match.save(), inning1.save()]);
 
+    await this.emitMatchStartNotification(match, userId);
+
     return {
       match,
       inning: inning1,
@@ -937,6 +1032,8 @@ export class MatchesService {
     this.applyOpenersAndBowler(match, inning1, dto);
 
     await Promise.all([match.save(), inning1.save()]);
+
+    await this.emitMatchStartNotification(match, userId);
 
     return {
       match,

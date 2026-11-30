@@ -16,6 +16,7 @@ import {
 } from 'class-validator';
 import { Type } from 'class-transformer';
 import { BallType, MatchType, PitchType } from '../../../schemas/match.schema';
+import { GeoLocationDto } from '../../../common/dto/geo-location.dto';
 
 export class MatchVenueDto {
   @ApiProperty({
@@ -41,6 +42,31 @@ export class MatchVenueDto {
   @IsString()
   @IsNotEmpty()
   city: string;
+
+  @ApiPropertyOptional({
+    example: 'city_blr_101',
+    description: 'Canonical city ID',
+  })
+  @IsOptional()
+  @IsString()
+  cityId?: string;
+
+  @ApiPropertyOptional({
+    example: 'Karnataka',
+    description: 'State name',
+  })
+  @IsOptional()
+  @IsString()
+  state?: string;
+
+  @ApiPropertyOptional({
+    type: () => GeoLocationDto,
+    description: 'GeoJSON coordinates [longitude, latitude]',
+  })
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => GeoLocationDto)
+  location?: GeoLocationDto;
 }
 
 export class MatchOfficialsDto {
@@ -270,4 +296,29 @@ export class CreateMatchDto {
   @IsOptional()
   @IsMongoId()
   tournamentId?: string;
+
+  @ApiPropertyOptional({
+    example: 'city_blr_101',
+    description: 'Optional root-level canonical city ID',
+  })
+  @IsOptional()
+  @IsString()
+  cityId?: string;
+
+  @ApiPropertyOptional({
+    example: 'Karnataka',
+    description: 'Optional root-level state name',
+  })
+  @IsOptional()
+  @IsString()
+  state?: string;
+
+  @ApiPropertyOptional({
+    type: () => GeoLocationDto,
+    description: 'Optional root-level GeoJSON coordinates',
+  })
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => GeoLocationDto)
+  location?: GeoLocationDto;
 }

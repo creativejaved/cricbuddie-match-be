@@ -4,6 +4,7 @@ import {
   PlayerSnapshot,
   PlayerSnapshotSchema,
 } from './common/player-snapshot.schema';
+import { GeoLocation, GeoLocationSchema } from './geo-location.schema';
 
 export type MatchDocument = HydratedDocument<Match>;
 
@@ -92,6 +93,15 @@ export class MatchVenue {
 
   @Prop({ required: true, type: String })
   city: string;
+
+  @Prop({ type: String, default: null, trim: true })
+  cityId?: string | null;
+
+  @Prop({ type: String, default: null, trim: true })
+  state?: string | null;
+
+  @Prop({ type: GeoLocationSchema, required: false })
+  location?: GeoLocation;
 }
 
 export const MatchVenueSchema = SchemaFactory.createForClass(MatchVenue);
@@ -273,6 +283,20 @@ export class Match {
 
   @Prop({ type: Number, default: 0 })
   lastSyncedSequence: number;
+
+  @Prop({ type: String, default: null, trim: true })
+  cityId?: string | null;
+
+  @Prop({ type: String, default: null, trim: true })
+  state?: string | null;
+
+  @Prop({ type: GeoLocationSchema, required: false })
+  location?: GeoLocation;
 }
 
 export const MatchSchema = SchemaFactory.createForClass(Match);
+
+MatchSchema.index({ cityId: 1 }, { sparse: true });
+MatchSchema.index({ 'venue.cityId': 1 }, { sparse: true });
+MatchSchema.index({ location: '2dsphere' }, { sparse: true });
+MatchSchema.index({ 'venue.location': '2dsphere' }, { sparse: true });

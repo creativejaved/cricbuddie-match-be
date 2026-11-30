@@ -28,6 +28,11 @@ export class QueryTournamentsDto {
   @IsString()
   city?: string;
 
+  @ApiPropertyOptional({ description: 'Filter by canonical City ID' })
+  @IsOptional()
+  @IsString()
+  cityId?: string;
+
   @ApiPropertyOptional({
     enum: TournamentCategory,
     description: 'Filter by tournament category',

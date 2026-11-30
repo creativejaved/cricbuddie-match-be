@@ -1,5 +1,6 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { HydratedDocument, Schema as MongooseSchema, Types } from 'mongoose';
+import { GeoLocation, GeoLocationSchema } from './geo-location.schema';
 
 export type TeamDocument = HydratedDocument<Team>;
 
@@ -58,6 +59,15 @@ export class Team {
   @Prop({ type: String, trim: true, default: null })
   city?: string | null;
 
+  @Prop({ type: String, trim: true, default: null })
+  cityId?: string | null;
+
+  @Prop({ type: String, trim: true, default: null })
+  state?: string | null;
+
+  @Prop({ type: GeoLocationSchema, required: false })
+  location?: GeoLocation;
+
   @Prop({ type: MongooseSchema.Types.ObjectId, required: true, index: true })
   ownerId: Types.ObjectId;
 
@@ -97,3 +107,6 @@ export class Team {
 }
 
 export const TeamSchema = SchemaFactory.createForClass(Team);
+
+TeamSchema.index({ cityId: 1 }, { sparse: true });
+TeamSchema.index({ location: '2dsphere' }, { sparse: true });

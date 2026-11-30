@@ -29,6 +29,7 @@ import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { OptionalJwtAuthGuard } from '../../common/guards/optional-jwt-auth.guard';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { ObjectIdValidationPipe } from '../../common/pipes/object-id-validation.pipe';
+import { MatchStatus } from '../../schemas/match.schema';
 
 @ApiTags('Matches')
 @Controller('matches')
@@ -77,6 +78,24 @@ export class MatchesController {
   @ApiParam({ name: 'userId', example: '672000000000000000000010' })
   getPlayerStats(@Param('userId', ObjectIdValidationPipe) userId: string) {
     return this.matchesService.getPlayerStats(userId);
+  }
+
+  /**
+   * 2c. Get paginated list of live matches with optional city/cityId filtering
+   */
+  @Get('live')
+  @UseGuards(OptionalJwtAuthGuard)
+  @ApiBearerAuth('JWT-auth')
+  @ApiOperation({
+    summary:
+      'Get paginated list of live matches with optional city/cityId filtering',
+  })
+  getLiveMatches(
+    @Query() query: QueryMatchesDto,
+    @CurrentUser('userId') currentUserId?: string,
+  ) {
+    query.status = MatchStatus.LIVE;
+    return this.matchesService.getMatches(query, currentUserId);
   }
 
   /**

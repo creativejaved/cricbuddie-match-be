@@ -15,6 +15,11 @@ export class QueryTeamsDto {
   @IsString()
   city?: string;
 
+  @ApiPropertyOptional({ description: 'Filter by canonical City ID' })
+  @IsOptional()
+  @IsString()
+  cityId?: string;
+
   @ApiPropertyOptional({ default: 1, minimum: 1 })
   @IsOptional()
   @Type(() => Number)

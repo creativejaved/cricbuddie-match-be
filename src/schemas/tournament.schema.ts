@@ -1,6 +1,7 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { HydratedDocument, Schema as MongooseSchema, Types } from 'mongoose';
 import { BallType, MatchType, PitchType } from './match.schema';
+import { GeoLocation, GeoLocationSchema } from './geo-location.schema';
 
 export type TournamentDocument = HydratedDocument<Tournament>;
 
@@ -111,6 +112,15 @@ export class Tournament {
 
   @Prop({ required: true, trim: true, type: String, index: true })
   city: string;
+
+  @Prop({ type: String, default: null, trim: true })
+  cityId?: string | null;
+
+  @Prop({ type: String, default: null, trim: true })
+  state?: string | null;
+
+  @Prop({ type: GeoLocationSchema, required: false })
+  location?: GeoLocation;
 
   @Prop({ required: true, trim: true, type: String })
   ground: string;
@@ -235,3 +245,6 @@ export class Tournament {
 }
 
 export const TournamentSchema = SchemaFactory.createForClass(Tournament);
+
+TournamentSchema.index({ cityId: 1 }, { sparse: true });
+TournamentSchema.index({ location: '2dsphere' }, { sparse: true });

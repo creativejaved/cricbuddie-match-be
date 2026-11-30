@@ -19,6 +19,8 @@ import { Match, MatchStatus, MatchType, PitchType, BallType } from '../../schema
 import { Inning } from '../../schemas/inning.schema';
 import { Team } from '../../schemas/team.schema';
 import { S3Service } from '../media/s3.service';
+import { NotificationProducerService } from '../notifications-producer/notifications-producer.service';
+import { NotificationType } from '../notifications-producer/notifications-producer.constants';
 
 describe('TournamentsService', () => {
   let service: TournamentsService;
@@ -26,6 +28,11 @@ describe('TournamentsService', () => {
   const mockS3Service = {
     generatePresignedUploadUrl: jest.fn(),
     deleteObject: jest.fn<any>().mockResolvedValue(undefined),
+  };
+
+  const mockNotificationProducerService = {
+    emit: jest.fn<any>().mockResolvedValue(undefined),
+    emitMany: jest.fn<any>().mockResolvedValue(undefined),
   };
 
   const mockTournamentModel: any = jest.fn();
@@ -112,6 +119,8 @@ describe('TournamentsService', () => {
     mockTeamModel.findById = jest.fn();
     mockTeamModel.find = jest.fn();
     mockS3Service.deleteObject = jest.fn<any>().mockResolvedValue(undefined);
+    mockNotificationProducerService.emit.mockClear();
+    mockNotificationProducerService.emitMany.mockClear();
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -139,6 +148,10 @@ describe('TournamentsService', () => {
         {
           provide: S3Service,
           useValue: mockS3Service,
+        },
+        {
+          provide: NotificationProducerService,
+          useValue: mockNotificationProducerService,
         },
       ],
     }).compile();
@@ -175,6 +188,39 @@ describe('TournamentsService', () => {
       expect(result.inviteCode.length).toBe(8);
       expect(result.organizerId.toString()).toBe(organizerId.toString());
       expect(saveMock).toHaveBeenCalled();
+    });
+
+    it('should persist cityId, state, and location during tournament creation', async () => {
+      const saveMock = jest.fn<any>().mockResolvedValue(true);
+      mockTournamentModel.mockImplementation((dto) => ({
+        ...dto,
+        _id: tournamentId,
+        save: saveMock,
+      }));
+
+      const result = await service.create(organizerId.toString(), {
+        name: 'Delhi Premier League',
+        city: 'Delhi',
+        cityId: 'city_delhi_101',
+        state: 'Delhi',
+        location: {
+          type: 'Point',
+          coordinates: [77.24, 28.63],
+        },
+        ground: 'Feroz Shah Kotla',
+        organizerName: 'Arun Sharma',
+        organizerPhone: '+919876543210',
+        organizerEmail: 'arun@dpl.com',
+        startDate: '2026-12-01T00:00:00Z',
+        endDate: '2026-12-10T00:00:00Z',
+      });
+
+      expect(result.cityId).toBe('city_delhi_101');
+      expect(result.state).toBe('Delhi');
+      expect(result.location).toEqual({
+        type: 'Point',
+        coordinates: [77.24, 28.63],
+      });
     });
   });
 
@@ -249,6 +295,33 @@ describe('TournamentsService', () => {
           teamId: team1Id.toString(),
         }),
       ).rejects.toThrow(BadRequestException);
+    });
+
+    it('should emit ADDED_TO_TOURNAMENT when team is approved in tournament', async () => {
+      mockTournamentDoc.maxTeams = 8;
+      mockTournamentModel.findById = jest.fn().mockResolvedValue(mockTournamentDoc);
+      mockTeamModel.findById = jest.fn().mockResolvedValue(mockTeam1);
+      mockTournamentTeamModel.findOne = jest.fn().mockResolvedValue(null);
+      mockTournamentTeamModel.countDocuments = jest.fn().mockResolvedValue(0);
+
+      const saveMock = jest.fn().mockResolvedValue(true);
+      mockTournamentTeamModel.mockImplementation((dto) => ({
+        ...dto,
+        save: saveMock,
+      }));
+
+      await service.registerTeam(tournamentId.toString(), organizerId.toString(), {
+        teamId: team1Id.toString(),
+      });
+
+      expect(mockNotificationProducerService.emitMany).toHaveBeenCalledWith(
+        expect.arrayContaining([mockTeam1.ownerId.toString()]),
+        expect.objectContaining({
+          type: NotificationType.ADDED_TO_TOURNAMENT,
+          title: 'Added to Tournament',
+        }),
+        organizerId.toString(),
+      );
     });
 
     it('should reject approving a pending team registration when cap is reached', async () => {
@@ -450,6 +523,37 @@ describe('TournamentsService', () => {
       );
 
       expect(afterRemoval.sponsors.length).toBe(0);
+    });
+  });
+
+  describe('findAll', () => {
+    it('should filter tournaments by cityId with fallback to city regex in $or condition', async () => {
+      let capturedFilter: any = null;
+      mockTournamentModel.find = jest.fn().mockImplementation((filter) => {
+        capturedFilter = filter;
+        return {
+          sort: jest.fn().mockReturnThis(),
+          skip: jest.fn().mockReturnThis(),
+          limit: jest.fn().mockReturnThis(),
+          lean: jest.fn().mockResolvedValue([mockTournamentDoc]),
+        };
+      });
+      mockTournamentModel.countDocuments = jest.fn().mockResolvedValue(1);
+
+      const result = await service.findAll({
+        cityId: 'city_delhi_101',
+        city: 'Delhi',
+      });
+
+      expect(result.total).toBe(1);
+      expect(capturedFilter.$and).toBeDefined();
+
+      const cityOrCondition = capturedFilter.$and.find((c: any) => c.$or);
+      expect(cityOrCondition).toBeDefined();
+      expect(cityOrCondition.$or).toEqual([
+        { cityId: 'city_delhi_101' },
+        { city: expect.any(RegExp) },
+      ]);
     });
   });
 });

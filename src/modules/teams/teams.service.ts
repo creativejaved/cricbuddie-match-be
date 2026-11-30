@@ -19,6 +19,8 @@ import {
 } from '../../schemas/team-member.schema';
 import { IdentityClientService } from '../identity-client/identity-client.service';
 import { S3Service } from '../media/s3.service';
+import { NotificationProducerService } from '../notifications-producer/notifications-producer.service';
+import { NotificationType } from '../notifications-producer/notifications-producer.constants';
 import { CreateTeamDto } from './dto/create-team.dto';
 import { UpdateTeamDto } from './dto/update-team.dto';
 import { AddMemberDto } from './dto/add-member.dto';
@@ -47,6 +49,7 @@ export class TeamsService {
     private readonly identityClientService: IdentityClientService,
     private readonly configService: ConfigService,
     private readonly s3Service: S3Service,
+    private readonly notificationProducerService: NotificationProducerService,
   ) {
     this.webAppUrl =
       this.configService.get<string>('WEB_APP_URL') || 'http://localhost:5173';
@@ -163,6 +166,9 @@ export class TeamsService {
       name: dto.name.trim(),
       shortName: dto.shortName.trim().toUpperCase(),
       city: dto.city ? dto.city.trim() : null,
+      cityId: dto.cityId ? dto.cityId.trim() : null,
+      state: dto.state ? dto.state.trim() : null,
+      location: dto.location || null,
       logoUrl: dto.logoUrl || null,
       logoKey: dto.logoKey || null,
       bannerUrl: dto.bannerUrl || null,
@@ -213,10 +219,17 @@ export class TeamsService {
     const filter: Record<string, any> = { isActive: true };
     const andConditions: Record<string, any>[] = [];
 
-    if (query.city && query.city.trim()) {
-      const cityEsc = query.city
-        .trim()
-        .replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const cityId = query.cityId?.trim();
+    const city = query.city?.trim();
+
+    if (cityId) {
+      const cityRegexTarget = city || cityId;
+      const cityEsc = cityRegexTarget.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      andConditions.push({
+        $or: [{ cityId }, { city: new RegExp(cityEsc, 'i') }],
+      });
+    } else if (city) {
+      const cityEsc = city.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       andConditions.push({ city: new RegExp(cityEsc, 'i') });
     }
 
@@ -540,6 +553,11 @@ export class TeamsService {
     if (dto.shortName !== undefined)
       team.shortName = dto.shortName.trim().toUpperCase();
     if (dto.city !== undefined) team.city = dto.city ? dto.city.trim() : null;
+    if (dto.cityId !== undefined)
+      team.cityId = dto.cityId ? dto.cityId.trim() : null;
+    if (dto.state !== undefined)
+      team.state = dto.state ? dto.state.trim() : null;
+    if (dto.location !== undefined) team.location = dto.location as any;
     if (dto.logoUrl !== undefined) team.logoUrl = dto.logoUrl;
     if (dto.logoKey !== undefined) team.logoKey = dto.logoKey;
     if (dto.bannerUrl !== undefined) team.bannerUrl = dto.bannerUrl;
@@ -969,6 +987,18 @@ export class TeamsService {
       });
     }
 
+    // Notify added player
+    await this.notificationProducerService.emit(
+      {
+        userId: dto.targetUserId,
+        type: NotificationType.TEAM_INVITE,
+        title: 'Added to Team',
+        body: `You were added to ${team.name}`,
+        data: { teamId: team._id.toString() },
+      },
+      requesterUserId,
+    );
+
     return member;
   }
 
@@ -1144,6 +1174,36 @@ export class TeamsService {
       });
     }
 
+    const adminRecipientIds = [
+      team.ownerId.toString(),
+      ...(team.adminIds || []).map((id) => id.toString()),
+    ];
+    const playerName = snapshot.fullName || snapshot.username || 'A player';
+
+    if (newStatus === MembershipStatus.PENDING_ADMIN) {
+      await this.notificationProducerService.emitMany(
+        adminRecipientIds,
+        {
+          type: NotificationType.JOIN_REQUEST,
+          title: 'Team Join Request',
+          body: `${playerName} requested to join ${team.name}`,
+          data: { teamId: team._id.toString(), requesterId: userId },
+        },
+        userId,
+      );
+    } else if (newStatus === MembershipStatus.ACTIVE) {
+      await this.notificationProducerService.emitMany(
+        adminRecipientIds,
+        {
+          type: NotificationType.TEAM_JOINED,
+          title: 'New Team Member',
+          body: `${playerName} joined ${team.name}`,
+          data: { teamId: team._id.toString(), userId },
+        },
+        userId,
+      );
+    }
+
     return {
       message:
         newStatus === MembershipStatus.ACTIVE
@@ -1237,6 +1297,9 @@ export class TeamsService {
       );
     }
 
+    const requesterId = membership.userId.toString();
+    const teamIdStr = team._id.toString();
+
     if (dto.action === RequestAction.APPROVE) {
       membership.status = MembershipStatus.ACTIVE;
       membership.joinedAt = new Date();
@@ -1246,10 +1309,45 @@ export class TeamsService {
         $inc: { activeMemberCount: 1 },
       });
 
+      await this.notificationProducerService.emit(
+        {
+          userId: requesterId,
+          type: NotificationType.REQUEST_APPROVED,
+          title: 'Request Approved',
+          body: `You're now a member of ${team.name}`,
+          data: { teamId: teamIdStr },
+        },
+        userId,
+      );
+
+      await this.notificationProducerService.resolveNotification({
+        type: 'JOIN_REQUEST',
+        matchData: { teamId: teamIdStr, requesterId },
+        actionStatus: 'APPROVED',
+      });
+
       return membership;
     } else {
       // Delete record to free unique index { teamId: 1, userId: 1 }
       await this.teamMemberModel.findByIdAndDelete(membership._id);
+
+      await this.notificationProducerService.emit(
+        {
+          userId: requesterId,
+          type: NotificationType.REQUEST_REJECTED,
+          title: 'Request Declined',
+          body: `Your request to join ${team.name} was declined`,
+          data: { teamId: teamIdStr },
+        },
+        userId,
+      );
+
+      await this.notificationProducerService.resolveNotification({
+        type: 'JOIN_REQUEST',
+        matchData: { teamId: teamIdStr, requesterId },
+        actionStatus: 'DECLINED',
+      });
+
       return {
         message: 'Join request rejected',
       };

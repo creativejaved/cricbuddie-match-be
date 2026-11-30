@@ -10,8 +10,11 @@ import {
   MaxLength,
   MinLength,
   ValidateIf,
+  ValidateNested,
 } from 'class-validator';
+import { Type } from 'class-transformer';
 import { TeamJoinPolicy } from '../../../schemas/team.schema';
+import { GeoLocationDto } from '../../../common/dto/geo-location.dto';
 
 export class UpdateTeamDto {
   @ApiPropertyOptional({ example: 'Royal Challengers Bangalore' })
@@ -36,6 +39,25 @@ export class UpdateTeamDto {
   @IsString()
   @MaxLength(50)
   city?: string;
+
+  @ApiPropertyOptional({ example: 'city_blr_101', description: 'Canonical city ID' })
+  @IsOptional()
+  @IsString()
+  cityId?: string;
+
+  @ApiPropertyOptional({ example: 'Karnataka', description: 'State name' })
+  @IsOptional()
+  @IsString()
+  state?: string;
+
+  @ApiPropertyOptional({
+    type: () => GeoLocationDto,
+    description: 'GeoJSON coordinates [longitude, latitude]',
+  })
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => GeoLocationDto)
+  location?: GeoLocationDto;
 
   @ApiPropertyOptional({
     example: 'https://cdn.cricbuddie.com/logos/rcb-new.png',

@@ -15,9 +15,16 @@ import { Inning } from '../../schemas/inning.schema';
 import { Ball } from '../../schemas/ball.schema';
 import { Team } from '../../schemas/team.schema';
 import { MembershipStatus, TeamMember } from '../../schemas/team-member.schema';
+import { NotificationProducerService } from '../notifications-producer/notifications-producer.service';
+import { NotificationType } from '../notifications-producer/notifications-producer.constants';
 
 describe('MatchesService', () => {
   let service: MatchesService;
+
+  const mockNotificationProducerService = {
+    emit: jest.fn<any>().mockResolvedValue(undefined),
+    emitMany: jest.fn<any>().mockResolvedValue(undefined),
+  };
 
   const mockMatchModel: any = jest.fn();
   const mockInningModel: any = jest.fn();
@@ -135,7 +142,13 @@ describe('MatchesService', () => {
     });
     mockTeamModel.findByIdAndUpdate = jest.fn().mockResolvedValue(true);
 
-    mockTeamMemberModel.find = jest.fn();
+    mockTeamMemberModel.find = jest.fn().mockReturnValue({
+      select: jest.fn().mockReturnValue({
+        lean: jest.fn().mockResolvedValue([]),
+      }),
+    });
+    mockNotificationProducerService.emit.mockClear();
+    mockNotificationProducerService.emitMany.mockClear();
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -147,6 +160,10 @@ describe('MatchesService', () => {
         {
           provide: getModelToken(TeamMember.name),
           useValue: mockTeamMemberModel,
+        },
+        {
+          provide: NotificationProducerService,
+          useValue: mockNotificationProducerService,
         },
       ],
     }).compile();
@@ -199,6 +216,14 @@ describe('MatchesService', () => {
       expect(result.status).toBe(MatchStatus.SCHEDULED);
       expect(result.teamA.name).toBe('Royal Strikers');
       expect(result.teamB.name).toBe('Chennai Kings');
+      expect(mockNotificationProducerService.emitMany).toHaveBeenCalledWith(
+        expect.arrayContaining([mockTeamA.ownerId.toString(), mockTeamB.ownerId.toString()]),
+        expect.objectContaining({
+          type: NotificationType.ADDED_TO_MATCH,
+          title: 'New Match Scheduled',
+        }),
+        creatorId.toString(),
+      );
     });
   });
 
@@ -346,6 +371,15 @@ describe('MatchesService', () => {
       expect(result.inning.battingTeamId).toBe(teamAId);
       expect(result.inning.bowlingTeamId).toBe(teamBId);
       expect(inningSaveMock).toHaveBeenCalled();
+      expect(mockNotificationProducerService.emitMany).toHaveBeenCalledWith(
+        expect.arrayContaining([player1Id.toString(), player2Id.toString()]),
+        expect.objectContaining({
+          type: NotificationType.MATCH_START,
+          title: 'Match Live',
+          body: expect.stringContaining('has started!'),
+        }),
+        creatorId.toString(),
+      );
     });
   });
 
@@ -617,6 +651,15 @@ describe('MatchesService', () => {
       expect(result.inning.battingCard.length).toBe(2);
       expect(result.inning.bowlingCard.length).toBe(1);
       expect(inningSaveMock).toHaveBeenCalled();
+      expect(mockNotificationProducerService.emitMany).toHaveBeenCalledWith(
+        expect.arrayContaining([player1Id.toString(), player2Id.toString()]),
+        expect.objectContaining({
+          type: NotificationType.MATCH_START,
+          title: 'Match Live',
+          body: expect.stringContaining('has started!'),
+        }),
+        creatorId.toString(),
+      );
     });
 
     it('should reject if striker and non-striker are identical', async () => {
@@ -676,6 +719,84 @@ describe('MatchesService', () => {
           (c: any) => c.status === MatchStatus.LIVE,
         ),
       ).toBe(true);
+    });
+
+    it('should filter by cityId with fallback to city regex in $or condition', async () => {
+      let capturedFilter: any = null;
+      mockMatchModel.find = jest.fn().mockImplementation((filter) => {
+        capturedFilter = filter;
+        return {
+          sort: jest.fn().mockReturnThis(),
+          skip: jest.fn().mockReturnThis(),
+          limit: jest.fn().mockReturnThis(),
+          lean: jest.fn().mockResolvedValue([mockMatchDoc]),
+        };
+      });
+
+      await service.findAll({
+        status: MatchStatus.LIVE,
+        cityId: 'city_delhi_101',
+        city: 'Delhi',
+      });
+
+      expect(capturedFilter.status).toBe(MatchStatus.LIVE);
+      expect(capturedFilter.$and).toBeDefined();
+
+      const cityOrCondition = capturedFilter.$and.find((cond: any) => cond.$or);
+      expect(cityOrCondition).toBeDefined();
+      expect(cityOrCondition.$or).toEqual(
+        expect.arrayContaining([
+          { 'venue.cityId': 'city_delhi_101' },
+          { cityId: 'city_delhi_101' },
+          { 'venue.city': expect.any(RegExp) },
+          { city: expect.any(RegExp) },
+        ]),
+      );
+    });
+
+    it('should persist cityId, state, and location on venue and root during createMatch', async () => {
+      mockTeamModel.findOne = jest
+        .fn()
+        .mockResolvedValueOnce(mockTeamA)
+        .mockResolvedValueOnce(mockTeamB);
+
+      const matchSaveMock = jest.fn().mockResolvedValue(true);
+      mockMatchModel.mockImplementation((doc) => ({
+        ...doc,
+        _id: matchId,
+        save: matchSaveMock,
+      }));
+
+      const result = await service.createMatch(creatorId.toString(), {
+        teamAId: teamAId.toString(),
+        teamBId: teamBId.toString(),
+        matchType: MatchType.LIMITED_OVERS,
+        oversPerInnings: 20,
+        venue: {
+          ground: 'Feroz Shah Kotla',
+          city: 'Delhi',
+          cityId: 'city_delhi_101',
+          state: 'Delhi',
+          location: {
+            type: 'Point',
+            coordinates: [77.24, 28.63],
+          },
+        },
+        scheduledAt: '2026-12-01T10:00:00Z',
+      });
+
+      expect(result.cityId).toBe('city_delhi_101');
+      expect(result.state).toBe('Delhi');
+      expect(result.location).toEqual({
+        type: 'Point',
+        coordinates: [77.24, 28.63],
+      });
+      expect(result.venue.cityId).toBe('city_delhi_101');
+      expect(result.venue.state).toBe('Delhi');
+      expect(result.venue.location).toEqual({
+        type: 'Point',
+        coordinates: [77.24, 28.63],
+      });
     });
   });
 });

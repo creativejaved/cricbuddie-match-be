@@ -21,6 +21,7 @@ import {
   TournamentFormat,
 } from '../../../schemas/tournament.schema';
 import { BallType, MatchType, PitchType } from '../../../schemas/match.schema';
+import { GeoLocationDto } from '../../../common/dto/geo-location.dto';
 
 export class PointsConfigDto {
   @ApiPropertyOptional({ default: 2, description: 'Points awarded for a win' })
@@ -90,6 +91,25 @@ export class CreateTournamentDto {
   @IsString()
   @IsNotEmpty()
   city: string;
+
+  @ApiPropertyOptional({ example: 'city_delhi_101', description: 'Canonical city ID' })
+  @IsOptional()
+  @IsString()
+  cityId?: string;
+
+  @ApiPropertyOptional({ example: 'Delhi', description: 'Host state name' })
+  @IsOptional()
+  @IsString()
+  state?: string;
+
+  @ApiPropertyOptional({
+    type: () => GeoLocationDto,
+    description: 'GeoJSON coordinates [longitude, latitude]',
+  })
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => GeoLocationDto)
+  location?: GeoLocationDto;
 
   @ApiProperty({
     example: 'Feroz Shah Kotla Ground',

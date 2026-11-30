@@ -38,6 +38,8 @@ import { UpdateTeamRegistrationDto } from './dto/update-team-registration.dto';
 import { AddSponsorDto } from './dto/add-sponsor.dto';
 import { CreateTournamentMatchDto } from './dto/create-tournament-match.dto';
 import { S3Service } from '../media/s3.service';
+import { NotificationProducerService } from '../notifications-producer/notifications-producer.service';
+import { NotificationType } from '../notifications-producer/notifications-producer.constants';
 
 @Injectable()
 export class TournamentsService {
@@ -55,6 +57,7 @@ export class TournamentsService {
     @InjectModel(Team.name)
     private readonly teamModel: Model<TeamDocument>,
     private readonly s3Service: S3Service,
+    private readonly notificationProducerService: NotificationProducerService,
   ) {}
 
   /**
@@ -105,6 +108,9 @@ export class TournamentsService {
       bannerUrl: dto.bannerUrl || null,
       bannerKey: dto.bannerKey || null,
       city: dto.city,
+      cityId: dto.cityId ? dto.cityId.trim() : null,
+      state: dto.state ? dto.state.trim() : null,
+      location: dto.location || null,
       ground: dto.ground,
       organizerId,
       adminIds: [organizerId],
@@ -154,9 +160,21 @@ export class TournamentsService {
       andConditions.push({ status: query.status });
     }
 
-    if (query.city) {
+    const cityId = query.cityId?.trim();
+    const city = query.city?.trim();
+
+    if (cityId) {
+      const cityRegexTarget = city || cityId;
+      const cityRegex = new RegExp(
+        cityRegexTarget.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'),
+        'i',
+      );
       andConditions.push({
-        city: new RegExp(query.city.trim(), 'i'),
+        $or: [{ cityId }, { city: cityRegex }],
+      });
+    } else if (city) {
+      andConditions.push({
+        city: new RegExp(city.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i'),
       });
     }
 
@@ -414,6 +432,27 @@ export class TournamentsService {
     });
 
     await tournamentTeam.save();
+
+    if (targetStatus === RegistrationStatus.APPROVED) {
+      const teamRecipientIds = [
+        team.ownerId.toString(),
+        ...(team.adminIds || []).map((id) => id.toString()),
+      ];
+      await this.notificationProducerService.emitMany(
+        teamRecipientIds,
+        {
+          type: NotificationType.ADDED_TO_TOURNAMENT,
+          title: 'Added to Tournament',
+          body: `${team.name} was added to ${tournament.name}`,
+          data: {
+            tournamentId: tournament._id.toString(),
+            teamId: team._id.toString(),
+          },
+        },
+        userId,
+      );
+    }
+
     return tournamentTeam;
   }
 
@@ -494,6 +533,9 @@ export class TournamentsService {
       }
     }
 
+    const wasApproved =
+      reg.registrationStatus === RegistrationStatus.APPROVED;
+
     if (dto.status) {
       reg.registrationStatus = dto.status;
     }
@@ -502,6 +544,30 @@ export class TournamentsService {
     }
 
     await reg.save();
+
+    if (!wasApproved && dto.status === RegistrationStatus.APPROVED) {
+      const team = await this.teamModel.findById(reg.teamId);
+      if (team) {
+        const teamRecipientIds = [
+          team.ownerId.toString(),
+          ...(team.adminIds || []).map((id) => id.toString()),
+        ];
+        await this.notificationProducerService.emitMany(
+          teamRecipientIds,
+          {
+            type: NotificationType.ADDED_TO_TOURNAMENT,
+            title: 'Added to Tournament',
+            body: `${team.name} was added to ${tournament.name}`,
+            data: {
+              tournamentId: tournament._id.toString(),
+              teamId: team._id.toString(),
+            },
+          },
+          userId,
+        );
+      }
+    }
+
     return reg;
   }
 
@@ -690,7 +756,13 @@ export class TournamentsService {
                 ground: tournament.ground,
                 groundName: tournament.ground,
                 city: tournament.city,
+                cityId: tournament.cityId || null,
+                state: tournament.state || null,
+                location: tournament.location || null,
               },
+              cityId: tournament.cityId || null,
+              state: tournament.state || null,
+              location: tournament.location || null,
               scheduledAt: new Date(scheduledTimeOffset),
               status: MatchStatus.SCHEDULED,
               createdBy: tournament.organizerId,
@@ -759,7 +831,13 @@ export class TournamentsService {
                 ground: tournament.ground,
                 groundName: tournament.ground,
                 city: tournament.city,
+                cityId: tournament.cityId || null,
+                state: tournament.state || null,
+                location: tournament.location || null,
               },
+              cityId: tournament.cityId || null,
+              state: tournament.state || null,
+              location: tournament.location || null,
               scheduledAt: new Date(scheduledTimeOffset),
               status: MatchStatus.SCHEDULED,
               createdBy: tournament.organizerId,
@@ -872,7 +950,13 @@ export class TournamentsService {
         ground: dto.ground || tournament.ground,
         groundName: dto.ground || tournament.ground,
         city: tournament.city,
+        cityId: tournament.cityId || null,
+        state: tournament.state || null,
+        location: tournament.location || null,
       },
+      cityId: tournament.cityId || null,
+      state: tournament.state || null,
+      location: tournament.location || null,
       scheduledAt: new Date(dto.scheduledAt),
       status: MatchStatus.SCHEDULED,
       createdBy: tournament.organizerId,

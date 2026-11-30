@@ -46,6 +46,11 @@ export class QueryMatchesDto {
   @IsString()
   city?: string;
 
+  @ApiPropertyOptional({ description: 'Filter by canonical City ID' })
+  @IsOptional()
+  @IsString()
+  cityId?: string;
+
   @ApiPropertyOptional({ description: 'Filter by participating Team ID' })
   @IsOptional()
   @IsMongoId()

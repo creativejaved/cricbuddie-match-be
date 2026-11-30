@@ -18,6 +18,8 @@ import {
 } from '../../schemas/team-member.schema';
 import { IdentityClientService } from '../identity-client/identity-client.service';
 import { S3Service } from '../media/s3.service';
+import { NotificationProducerService } from '../notifications-producer/notifications-producer.service';
+import { NotificationType } from '../notifications-producer/notifications-producer.constants';
 import { InvitationAction } from './dto/respond-invitation.dto';
 import { RequestAction } from './dto/respond-request.dto';
 import { QueryRosterStatus } from './dto/query-team-members.dto';
@@ -29,6 +31,12 @@ describe('TeamsService', () => {
   const mockS3Service = {
     generatePresignedUploadUrl: jest.fn(),
     deleteObject: jest.fn<any>().mockResolvedValue(undefined),
+  };
+
+  const mockNotificationProducerService = {
+    emit: jest.fn<any>().mockResolvedValue(undefined),
+    emitMany: jest.fn<any>().mockResolvedValue(undefined),
+    resolveNotification: jest.fn<any>().mockResolvedValue(undefined),
   };
 
   const mockTeamModel: any = jest.fn();
@@ -69,6 +77,9 @@ describe('TeamsService', () => {
 
   beforeEach(async () => {
     mockS3Service.deleteObject = jest.fn<any>().mockResolvedValue(undefined);
+    mockNotificationProducerService.emit.mockClear();
+    mockNotificationProducerService.emitMany.mockClear();
+    mockNotificationProducerService.resolveNotification.mockClear();
     mockTeamModel.findOne = jest.fn();
     mockTeamModel.findByIdAndUpdate = jest.fn().mockResolvedValue(true);
     mockTeamMemberModel.find = jest.fn();
@@ -78,6 +89,7 @@ describe('TeamsService', () => {
     mockTeamMemberModel.countDocuments = jest.fn().mockResolvedValue(0);
     mockTeamMemberModel.updateOne = jest.fn().mockResolvedValue(true);
     mockTeamMemberModel.updateMany = jest.fn().mockResolvedValue(true);
+    mockTeamMemberModel.exists = jest.fn<any>().mockResolvedValue(null);
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -109,6 +121,10 @@ describe('TeamsService', () => {
         {
           provide: S3Service,
           useValue: mockS3Service,
+        },
+        {
+          provide: NotificationProducerService,
+          useValue: mockNotificationProducerService,
         },
       ],
     }).compile();
@@ -169,6 +185,55 @@ describe('TeamsService', () => {
       expect(result.membership.status).toBe(MembershipStatus.ACTIVE);
       expect(teamSaveMock).toHaveBeenCalled();
       expect(memberSaveMock).toHaveBeenCalled();
+    });
+
+    it('should persist cityId, state, and location during team creation', async () => {
+      jest.spyOn(identityClientService, 'getUserSnapshot').mockResolvedValue({
+        userId: ownerId.toString(),
+        fullName: 'Virat Kohli',
+        username: 'vkohli',
+        playerRole: 'TOP_ORDER_BATTER',
+        jerseyNumber: 18,
+        avatarUrl: null,
+        allowDirectTeamAdd: true,
+      });
+
+      mockTeamModel.findOne = jest.fn().mockReturnValue({
+        lean: jest.fn().mockResolvedValue(null),
+      });
+
+      mockTeamModel.mockImplementation((dto) => ({
+        ...dto,
+        _id: teamId,
+        save: jest.fn().mockResolvedValue(true),
+        toObject: () => ({ ...dto, _id: teamId }),
+      }));
+
+      mockTeamMemberModel.mockImplementation((dto) => ({
+        ...dto,
+        _id: new Types.ObjectId(),
+        save: jest.fn().mockResolvedValue(true),
+      }));
+
+      const result = await service.createTeam(ownerId.toString(), {
+        name: 'Royal Challengers',
+        shortName: 'RCB',
+        city: 'Bengaluru',
+        cityId: 'city_blr_101',
+        state: 'Karnataka',
+        location: {
+          type: 'Point',
+          coordinates: [77.59, 12.97],
+        },
+        joinPolicy: TeamJoinPolicy.OPEN,
+      });
+
+      expect(result.team.cityId).toBe('city_blr_101');
+      expect(result.team.state).toBe('Karnataka');
+      expect(result.team.location).toEqual({
+        type: 'Point',
+        coordinates: [77.59, 12.97],
+      });
     });
   });
 
@@ -321,6 +386,66 @@ describe('TeamsService', () => {
 
       expect(existingTeam.save).toHaveBeenCalled();
       expect(mockS3Service.deleteObject).not.toHaveBeenCalled();
+    });
+
+    it('should update cityId, state, and location on updateTeam', async () => {
+      const existingTeam = {
+        ...mockTeamDoc,
+        save: jest.fn<any>().mockResolvedValue(true),
+        toObject: jest.fn<any>().mockReturnValue({ ...mockTeamDoc }),
+      };
+      mockTeamModel.findOne = jest.fn().mockResolvedValue(existingTeam);
+
+      await service.updateTeam(teamId.toString(), ownerId.toString(), {
+        city: 'Delhi',
+        cityId: 'city_delhi_101',
+        state: 'Delhi',
+        location: {
+          type: 'Point',
+          coordinates: [77.24, 28.63],
+        },
+      });
+
+      expect(existingTeam.city).toBe('Delhi');
+      expect(existingTeam.cityId).toBe('city_delhi_101');
+      expect(existingTeam.state).toBe('Delhi');
+      expect(existingTeam.location).toEqual({
+        type: 'Point',
+        coordinates: [77.24, 28.63],
+      });
+      expect(existingTeam.save).toHaveBeenCalled();
+    });
+  });
+
+  describe('searchTeams', () => {
+    it('should filter teams by cityId with fallback to city regex in $or condition', async () => {
+      let capturedFilter: any = null;
+      mockTeamModel.find = jest.fn().mockImplementation((filter) => {
+        capturedFilter = filter;
+        return {
+          sort: jest.fn().mockReturnThis(),
+          skip: jest.fn().mockReturnThis(),
+          limit: jest.fn().mockReturnThis(),
+          lean: jest.fn().mockResolvedValue([mockTeamDoc]),
+        };
+      });
+      mockTeamModel.countDocuments = jest.fn().mockResolvedValue(1);
+
+      const result = await service.searchTeams({
+        cityId: 'city_blr_101',
+        city: 'Bengaluru',
+      });
+
+      expect(result.total).toBe(1);
+      expect(capturedFilter.isActive).toBe(true);
+      expect(capturedFilter.$and).toBeDefined();
+
+      const cityOr = capturedFilter.$and.find((c: any) => c.$or);
+      expect(cityOr).toBeDefined();
+      expect(cityOr.$or).toEqual([
+        { cityId: 'city_blr_101' },
+        { city: expect.any(RegExp) },
+      ]);
     });
   });
 
@@ -537,6 +662,15 @@ describe('TeamsService', () => {
       expect(mockTeamModel.findByIdAndUpdate).toHaveBeenCalledWith(teamId, {
         $inc: { activeMemberCount: 1 },
       });
+      expect(mockNotificationProducerService.emit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          userId: playerId.toString(),
+          type: NotificationType.TEAM_INVITE,
+          title: 'Added to Team',
+          body: expect.stringContaining(mockTeamDoc.name),
+        }),
+        ownerId.toString(),
+      );
     });
 
     it('should set status to PENDING_PLAYER if target has allowDirectTeamAdd=false', async () => {
@@ -689,6 +823,14 @@ describe('TeamsService', () => {
       expect(mockTeamModel.findByIdAndUpdate).toHaveBeenCalledWith(teamId, {
         $inc: { activeMemberCount: 1 },
       });
+      expect(mockNotificationProducerService.emitMany).toHaveBeenCalledWith(
+        expect.arrayContaining([ownerId.toString()]),
+        expect.objectContaining({
+          type: NotificationType.TEAM_JOINED,
+          title: 'New Team Member',
+        }),
+        playerId.toString(),
+      );
     });
 
     it('should join as PENDING_ADMIN if joinPolicy is APPROVAL', async () => {
@@ -720,6 +862,14 @@ describe('TeamsService', () => {
       );
       expect(result.membership.status).toBe(MembershipStatus.PENDING_ADMIN);
       expect(mockTeamModel.findByIdAndUpdate).not.toHaveBeenCalled();
+      expect(mockNotificationProducerService.emitMany).toHaveBeenCalledWith(
+        expect.arrayContaining([ownerId.toString()]),
+        expect.objectContaining({
+          type: NotificationType.JOIN_REQUEST,
+          title: 'Team Join Request',
+        }),
+        playerId.toString(),
+      );
     });
   });
 
@@ -730,6 +880,7 @@ describe('TeamsService', () => {
       const membershipDoc = {
         _id: new Types.ObjectId(),
         teamId,
+        userId: playerId,
         status: MembershipStatus.PENDING_ADMIN,
         save: jest.fn().mockResolvedValue(true),
       };
@@ -746,6 +897,24 @@ describe('TeamsService', () => {
       expect(mockTeamModel.findByIdAndUpdate).toHaveBeenCalledWith(teamId, {
         $inc: { activeMemberCount: 1 },
       });
+      expect(mockNotificationProducerService.emit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          userId: playerId.toString(),
+          type: NotificationType.REQUEST_APPROVED,
+          title: 'Request Approved',
+        }),
+        ownerId.toString(),
+      );
+      expect(
+        mockNotificationProducerService.resolveNotification,
+      ).toHaveBeenCalledWith({
+        type: 'JOIN_REQUEST',
+        matchData: {
+          teamId: teamId.toString(),
+          requesterId: playerId.toString(),
+        },
+        actionStatus: 'APPROVED',
+      });
     });
 
     it('should delete join request on REJECT', async () => {
@@ -754,6 +923,7 @@ describe('TeamsService', () => {
       const membershipDoc = {
         _id: new Types.ObjectId(),
         teamId,
+        userId: playerId,
         status: MembershipStatus.PENDING_ADMIN,
       };
       mockTeamMemberModel.findOne = jest.fn().mockResolvedValue(membershipDoc);
@@ -770,6 +940,24 @@ describe('TeamsService', () => {
         membershipDoc._id,
       );
       expect(mockTeamModel.findByIdAndUpdate).not.toHaveBeenCalled();
+      expect(mockNotificationProducerService.emit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          userId: playerId.toString(),
+          type: NotificationType.REQUEST_REJECTED,
+          title: 'Request Declined',
+        }),
+        ownerId.toString(),
+      );
+      expect(
+        mockNotificationProducerService.resolveNotification,
+      ).toHaveBeenCalledWith({
+        type: 'JOIN_REQUEST',
+        matchData: {
+          teamId: teamId.toString(),
+          requesterId: playerId.toString(),
+        },
+        actionStatus: 'DECLINED',
+      });
     });
   });
 
