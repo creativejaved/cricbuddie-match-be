@@ -19,13 +19,13 @@ import { BallType, MatchType, PitchType } from '../../../schemas/match.schema';
 import { GeoLocationDto } from '../../../common/dto/geo-location.dto';
 
 export class MatchVenueDto {
-  @ApiProperty({
+  @ApiPropertyOptional({
     example: 'M. Chinnaswamy Stadium',
-    description: 'Name of the cricket ground',
+    description: 'Name of the cricket ground (optional when only city or TBD is known)',
   })
+  @IsOptional()
   @IsString()
-  @IsNotEmpty()
-  ground: string;
+  ground?: string;
 
   @ApiPropertyOptional({
     example: 'M. Chinnaswamy Stadium',

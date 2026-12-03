@@ -2,6 +2,8 @@ import {
   Body,
   Controller,
   Get,
+  HttpCode,
+  HttpStatus,
   Param,
   ParseIntPipe,
   Patch,
@@ -32,6 +34,7 @@ export class ScoringController {
    * 1. Idempotent batch sync for ball-by-ball deliveries (Offline-First)
    */
   @Post(':matchId/balls/sync')
+  @HttpCode(HttpStatus.OK)
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth('JWT-auth')
   @ApiOperation({
@@ -55,6 +58,7 @@ export class ScoringController {
    * 2. Reversible undo for deliveries
    */
   @Post(':matchId/balls/undo')
+  @HttpCode(HttpStatus.OK)
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth('JWT-auth')
   @ApiOperation({

@@ -10,6 +10,7 @@ import {
   IsString,
   Max,
   Min,
+  ValidateIf,
   ValidateNested,
 } from 'class-validator';
 import { Type } from 'class-transformer';
@@ -22,40 +23,54 @@ export class BallWicketDto {
 
   @ApiPropertyOptional({ enum: DismissalType })
   @IsOptional()
+  @ValidateIf((_, v) => v !== null && v !== undefined)
   @IsEnum(DismissalType)
-  dismissalType?: DismissalType;
+  dismissalType?: DismissalType | null;
 
   @ApiPropertyOptional({ description: 'Dismissed player User ID' })
   @IsOptional()
+  @ValidateIf((_, v) => v !== null && v !== undefined)
   @IsMongoId()
-  dismissedPlayerId?: string;
+  dismissedPlayerId?: string | null;
 
   @ApiPropertyOptional({
     description: 'Fielder User ID (if caught, run out, stumped)',
   })
   @IsOptional()
+  @ValidateIf((_, v) => v !== null && v !== undefined)
   @IsMongoId()
-  fielderId?: string;
+  fielderId?: string | null;
 }
 
 export class BallEventDto {
-  @ApiProperty({
+  @ApiPropertyOptional({
     example: 'd9b2d63d-a233-4123-8472-1329abc12345',
     description: 'Client-generated UUIDv4 for idempotent sync',
   })
+  @ValidateIf((o) => !o.clientDeliveryId)
   @IsString()
   @IsNotEmpty()
-  clientEventId: string;
+  clientEventId?: string;
 
-  @ApiProperty({
+  @ApiPropertyOptional({
+    example: 'd9b2d63d-a233-4123-8472-1329abc12345',
+    description: 'Alias for clientEventId used by mobile delivery queue',
+  })
+  @ValidateIf((o) => !o.clientEventId)
+  @IsString()
+  @IsNotEmpty()
+  clientDeliveryId?: string;
+
+  @ApiPropertyOptional({
     example: 1,
     minimum: 1,
     description: 'Monotonic sequence number within the innings',
   })
+  @IsOptional()
   @IsInt()
   @Min(1)
   @Type(() => Number)
-  sequenceNumber: number;
+  sequenceNumber?: number;
 
   @ApiProperty({ example: 1, minimum: 1, description: '1-indexed over number' })
   @IsInt()
@@ -63,17 +78,36 @@ export class BallEventDto {
   @Type(() => Number)
   overNumber: number;
 
-  @ApiProperty({
+  @ApiPropertyOptional({
     example: 1,
-    minimum: 1,
-    maximum: 6,
-    description: 'Legal delivery counter within current over (1..6)',
+    minimum: 0,
+    maximum: 20,
+    description: 'Legal delivery counter within current over (0..ballsPerOver)',
   })
+  @ValidateIf(
+    (o) =>
+      o.ballInOver === undefined ||
+      o.ballInOver === null ||
+      (o.legalBallInOver !== undefined && o.legalBallInOver !== null),
+  )
   @IsInt()
-  @Min(1)
-  @Max(6)
+  @Min(0)
+  @Max(20)
   @Type(() => Number)
-  legalBallInOver: number;
+  legalBallInOver?: number;
+
+  @ApiPropertyOptional({
+    example: 1,
+    minimum: 0,
+    maximum: 20,
+    description: 'Alias for legalBallInOver',
+  })
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(20)
+  @Type(() => Number)
+  ballInOver?: number;
 
   @ApiProperty({ description: 'Bowler User ID' })
   @IsMongoId()
@@ -90,22 +124,24 @@ export class BallEventDto {
   @IsNotEmpty()
   nonStrikerId: string;
 
-  @ApiProperty({
+  @ApiPropertyOptional({
     default: 0,
     minimum: 0,
     maximum: 7,
     description: 'Runs scored off the bat',
   })
+  @IsOptional()
   @IsInt()
   @Min(0)
   @Max(7)
   @Type(() => Number)
-  runsOffBat: number;
+  runsOffBat?: number = 0;
 
   @ApiPropertyOptional({ enum: ExtraType, default: ExtraType.NONE })
   @IsOptional()
+  @ValidateIf((_, v) => v !== null && v !== undefined)
   @IsEnum(ExtraType)
-  extraType?: ExtraType = ExtraType.NONE;
+  extraType?: ExtraType | null = ExtraType.NONE;
 
   @ApiPropertyOptional({ default: 0, minimum: 0 })
   @IsOptional()
@@ -114,11 +150,12 @@ export class BallEventDto {
   @Type(() => Number)
   extraRuns?: number = 0;
 
-  @ApiProperty({
+  @ApiPropertyOptional({
     description: 'False for WIDE, NO_BALL, PENALTY; true otherwise',
   })
+  @IsOptional()
   @IsBoolean()
-  isLegalDelivery: boolean;
+  isLegalDelivery?: boolean;
 
   @ApiPropertyOptional({ default: false })
   @IsOptional()
@@ -132,15 +169,17 @@ export class BallEventDto {
 
   @ApiPropertyOptional({ type: BallWicketDto })
   @IsOptional()
+  @ValidateIf((_, v) => v !== null && v !== undefined)
   @ValidateNested()
   @Type(() => BallWicketDto)
-  wicket?: BallWicketDto;
+  wicket?: BallWicketDto | null;
 
-  @ApiProperty({
+  @ApiPropertyOptional({
     example: '2026-11-20T10:15:30.000Z',
     description: 'Device timestamp when delivery was recorded',
   })
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null && v !== undefined)
   @IsDateString()
-  @IsNotEmpty()
-  recordedAt: string;
+  recordedAt?: string | null;
 }

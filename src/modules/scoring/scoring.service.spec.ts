@@ -2,11 +2,19 @@ import { jest } from '@jest/globals';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getModelToken } from '@nestjs/mongoose';
 import { Types } from 'mongoose';
-import { BadRequestException, ForbiddenException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, ValidationPipe } from '@nestjs/common';
 import { ScoringService } from './scoring.service';
-import { Match, MatchStatus } from '../../schemas/match.schema';
+import { SyncBallsDto } from './dto/sync-balls.dto';
+import {
+  Match,
+  MatchStatus,
+  OfficialInviteStatus,
+  OfficialRole,
+  TossDecision,
+} from '../../schemas/match.schema';
 import { Inning } from '../../schemas/inning.schema';
 import { Ball, DismissalType, ExtraType } from '../../schemas/ball.schema';
+import { Tournament } from '../../schemas/tournament.schema';
 
 describe('ScoringService', () => {
   let service: ScoringService;
@@ -14,6 +22,7 @@ describe('ScoringService', () => {
   const mockMatchModel: any = jest.fn();
   const mockInningModel: any = jest.fn();
   const mockBallModel: any = jest.fn();
+  const mockTournamentModel: any = jest.fn();
 
   const matchId = new Types.ObjectId('672000000000000000000050');
   const scorerId = new Types.ObjectId('672000000000000000000002');
@@ -98,6 +107,7 @@ describe('ScoringService', () => {
     mockBallModel.find = jest.fn();
     mockBallModel.insertMany = jest.fn().mockResolvedValue(true);
     mockBallModel.updateMany = jest.fn().mockResolvedValue(true);
+    mockTournamentModel.exists = jest.fn().mockResolvedValue(null);
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -105,6 +115,10 @@ describe('ScoringService', () => {
         { provide: getModelToken(Match.name), useValue: mockMatchModel },
         { provide: getModelToken(Inning.name), useValue: mockInningModel },
         { provide: getModelToken(Ball.name), useValue: mockBallModel },
+        {
+          provide: getModelToken(Tournament.name),
+          useValue: mockTournamentModel,
+        },
       ],
     }).compile();
 
@@ -154,6 +168,51 @@ describe('ScoringService', () => {
           testMatch,
           '672000000000000000000999',
         ),
+      ).toBe(false);
+    });
+
+    it('should authorize match scorers with ACTIVE or legacy APPROVED status in scorers or officialInvites', () => {
+      const activeScorerId = new Types.ObjectId('672000000000000000000992');
+      const legacyApprovedScorerId = new Types.ObjectId(
+        '672000000000000000000993',
+      );
+      const pendingScorerId = new Types.ObjectId('672000000000000000000994');
+
+      const testMatch: any = {
+        createdBy: scorerId,
+        officials: { scorerIds: [] },
+        scorers: [
+          {
+            userId: activeScorerId,
+            role: OfficialRole.SCORER,
+            status: OfficialInviteStatus.ACTIVE,
+          },
+          {
+            userId: pendingScorerId,
+            role: OfficialRole.SCORER,
+            status: OfficialInviteStatus.PENDING,
+          },
+        ],
+        officialInvites: [
+          {
+            userId: legacyApprovedScorerId,
+            role: OfficialRole.SCORER,
+            status: OfficialInviteStatus.APPROVED,
+          },
+        ],
+      };
+
+      expect(
+        service.isAuthorizedScorer(testMatch, activeScorerId.toString()),
+      ).toBe(true);
+      expect(
+        service.isAuthorizedScorer(
+          testMatch,
+          legacyApprovedScorerId.toString(),
+        ),
+      ).toBe(true);
+      expect(
+        service.isAuthorizedScorer(testMatch, pendingScorerId.toString()),
       ).toBe(false);
     });
   });
@@ -704,6 +763,228 @@ describe('ScoringService', () => {
       const result = await service.recomputeInningsState(matchId, 2);
       expect(result!.inning.isCompleted).toBe(true);
       expect(result!.inning.totalRuns).toBe(12);
+    });
+  });
+
+  describe('hasScoringAuthority (tournament approved scorer)', () => {
+    it('should authorize an approved tournament scorer for a tournament match', async () => {
+      const tournamentScorerId = new Types.ObjectId('672000000000000000000555');
+      const tournamentMatch: any = {
+        ...mockMatchDoc,
+        tournamentId: new Types.ObjectId('672000000000000000000100'),
+      };
+      mockTournamentModel.exists = jest.fn().mockResolvedValue({
+        _id: tournamentMatch.tournamentId,
+      });
+
+      const authorized = await service.hasScoringAuthority(
+        tournamentMatch,
+        tournamentScorerId.toString(),
+      );
+
+      expect(authorized).toBe(true);
+      expect(mockTournamentModel.exists).toHaveBeenCalled();
+    });
+  });
+
+  describe('syncBalls status transitions, idempotency, and DTO validation', () => {
+    it('should validate clientDeliveryId, ballInOver, legalBallInOver=0, and nullable wicket under strict ValidationPipe', async () => {
+      const pipe = new ValidationPipe({
+        whitelist: true,
+        forbidNonWhitelisted: true,
+        transform: true,
+      });
+
+      const payload = {
+        inningsNumber: 1,
+        events: [
+          {
+            clientDeliveryId: 'mob-deliv-1',
+            overNumber: 1,
+            ballInOver: 0,
+            bowlerId: bowler1Id.toString(),
+            strikerId: batter1Id.toString(),
+            nonStrikerId: batter2Id.toString(),
+            runsOffBat: 0,
+            extraType: ExtraType.WIDE,
+            extraRuns: 1,
+            wicket: null,
+          },
+        ],
+      };
+
+      const parsed = await pipe.transform(payload, {
+        type: 'body',
+        metatype: SyncBallsDto,
+      });
+      expect(parsed.events[0].clientDeliveryId).toBe('mob-deliv-1');
+      expect(parsed.events[0].ballInOver).toBe(0);
+    });
+
+    it('should auto-transition TOSS match with toss, Playing XI, and openers to LIVE', async () => {
+      const tossMatch: any = {
+        ...mockMatchDoc,
+        status: MatchStatus.TOSS,
+        toss: { wonByTeamId: teamAId, decision: TossDecision.BAT },
+        teamB: {
+          ...mockMatchDoc.teamB,
+          playingXI: [
+            { userId: bowler1Id, fullName: 'Jasprit Bumrah' },
+            { userId: new Types.ObjectId(), fullName: 'Player B2' },
+          ],
+        },
+      };
+      mockMatchModel.findById = jest.fn().mockResolvedValue(tossMatch);
+
+      const createdInning: any = {
+        ...mockInningDoc,
+        currentState: {
+          strikerId: batter1Id,
+          nonStrikerId: batter2Id,
+          currentBowlerId: bowler1Id,
+          currentOverNumber: 1,
+        },
+        markModified: jest.fn(),
+        save: jest.fn().mockResolvedValue(true),
+      };
+      mockInningModel.mockImplementation((doc: any) => ({
+        ...doc,
+        markModified: jest.fn(),
+        save: jest.fn().mockResolvedValue(true),
+      }));
+      mockInningModel.findOne = jest
+        .fn()
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce(createdInning);
+      mockBallModel.find = jest
+        .fn()
+        .mockReturnValueOnce({ lean: jest.fn().mockResolvedValue([]) })
+        .mockReturnValueOnce({
+          sort: jest.fn().mockReturnValue({
+            lean: jest.fn().mockResolvedValue([
+              {
+                sequenceNumber: 1,
+                overNumber: 1,
+                legalBallInOver: 1,
+                strikerId: batter1Id,
+                nonStrikerId: batter2Id,
+                bowlerId: bowler1Id,
+                runsOffBat: 1,
+                extraType: ExtraType.NONE,
+                extraRuns: 0,
+                isLegalDelivery: true,
+              },
+            ]),
+          }),
+        });
+
+      const result = await service.syncBalls(
+        matchId.toString(),
+        scorerId.toString(),
+        {
+          inningsNumber: 1,
+          events: [
+            {
+              clientDeliveryId: 'deliv-toss-1',
+              sequenceNumber: 1,
+              overNumber: 1,
+              ballInOver: 1,
+              bowlerId: bowler1Id.toString(),
+              strikerId: batter1Id.toString(),
+              nonStrikerId: batter2Id.toString(),
+              runsOffBat: 1,
+              isLegalDelivery: true,
+            },
+          ],
+        },
+      );
+
+      expect(tossMatch.status).toBe(MatchStatus.LIVE);
+      expect(result.syncedCount).toBe(1);
+      expect(result.matchSummary.status).toBe(MatchStatus.LIVE);
+    });
+
+    it('should return clear 400 error if opening striker/non-striker/bowler missing when match is in TOSS', async () => {
+      const tossMatch: any = {
+        ...mockMatchDoc,
+        status: MatchStatus.TOSS,
+        toss: { wonByTeamId: teamAId, decision: TossDecision.BAT },
+      };
+      mockMatchModel.findById = jest.fn().mockResolvedValue(tossMatch);
+      mockInningModel.findOne = jest.fn().mockResolvedValue({
+        ...mockInningDoc,
+        currentState: { currentOverNumber: 1 },
+      });
+      mockBallModel.find = jest.fn().mockReturnValueOnce({
+        lean: jest.fn().mockResolvedValue([]),
+      });
+
+      await expect(
+        service.syncBalls(matchId.toString(), scorerId.toString(), {
+          inningsNumber: 1,
+          events: [
+            {
+              clientEventId: 'evt-no-openers',
+              sequenceNumber: 1,
+              overNumber: 1,
+              legalBallInOver: 1,
+              bowlerId: '',
+              strikerId: '',
+              nonStrikerId: '',
+              runsOffBat: 0,
+              isLegalDelivery: true,
+            } as any,
+          ],
+        }),
+      ).rejects.toThrow(
+        'Set opening striker, non-striker, and bowler before scoring',
+      );
+    });
+
+    it('should return 200-compatible payload idempotently on duplicate legal slot or E11000 write error', async () => {
+      mockMatchModel.findById = jest.fn().mockResolvedValue(mockMatchDoc);
+      mockInningModel.findOne = jest.fn().mockResolvedValue(mockInningDoc);
+
+      // Simulate MongoDB E11000 race condition during insertMany
+      mockBallModel.find = jest
+        .fn()
+        .mockReturnValueOnce({ lean: jest.fn().mockResolvedValue([]) })
+        .mockReturnValueOnce({
+          sort: jest.fn().mockReturnValue({
+            lean: jest.fn().mockResolvedValue([]),
+          }),
+        });
+      mockBallModel.insertMany = jest.fn().mockRejectedValue({
+        code: 11000,
+        message: 'E11000 duplicate key error collection',
+        writeErrors: [{ code: 11000 }],
+      });
+
+      const result = await service.syncBalls(
+        matchId.toString(),
+        scorerId.toString(),
+        {
+          inningsNumber: 1,
+          events: [
+            {
+              clientDeliveryId: 'deliv-race-1',
+              sequenceNumber: 1,
+              overNumber: 1,
+              ballInOver: 1,
+              bowlerId: bowler1Id.toString(),
+              strikerId: batter1Id.toString(),
+              nonStrikerId: batter2Id.toString(),
+              runsOffBat: 0,
+              isLegalDelivery: true,
+            },
+          ],
+        },
+      );
+
+      expect(result.syncedCount).toBe(0);
+      expect(result.duplicateCount).toBe(1);
+      expect(result.inning).toBeDefined();
+      expect(result.matchSummary.status).toBe(MatchStatus.LIVE);
     });
   });
 });

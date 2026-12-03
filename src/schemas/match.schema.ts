@@ -11,9 +11,15 @@ export type MatchDocument = HydratedDocument<Match>;
 export enum MatchType {
   LIMITED_OVERS = 'LIMITED_OVERS',
   BOX_TURF = 'BOX_TURF',
+  BOX_CRICKET = 'BOX_CRICKET',
   PAIR_CRICKET = 'PAIR_CRICKET',
   TEST_MATCH = 'TEST_MATCH',
+  TEST = 'TEST',
   THE_HUNDRED = 'THE_HUNDRED',
+  T20 = 'T20',
+  T10 = 'T10',
+  ODI = 'ODI',
+  CUSTOM = 'CUSTOM',
 }
 
 // Backward compatibility alias for existing consumers
@@ -47,6 +53,67 @@ export enum TossDecision {
   BAT = 'BAT',
   BOWL = 'BOWL',
 }
+
+export enum OfficialRole {
+  UMPIRE = 'UMPIRE',
+  SCORER = 'SCORER',
+  COMMENTATOR = 'COMMENTATOR',
+  STREAMER = 'STREAMER',
+  REFEREE = 'REFEREE',
+}
+
+export enum OfficialInviteStatus {
+  PENDING = 'PENDING',
+  ACTIVE = 'ACTIVE',
+  APPROVED = 'APPROVED',
+}
+
+export const AUTHORIZED_INVITE_STATUSES: OfficialInviteStatus[] = [
+  OfficialInviteStatus.ACTIVE,
+  OfficialInviteStatus.APPROVED,
+];
+
+@Schema({ _id: false })
+export class MatchOfficialInvite {
+  @Prop({ type: MongooseSchema.Types.ObjectId, required: true })
+  userId: Types.ObjectId;
+
+  @Prop({ type: String, trim: true, default: null })
+  expertId?: string | null;
+
+  @Prop({ required: true, trim: true, type: String })
+  fullName: string;
+
+  @Prop({ type: String, trim: true, default: null })
+  username?: string | null;
+
+  @Prop({ type: String, trim: true, default: null })
+  phone?: string | null;
+
+  @Prop({ type: String, default: null })
+  avatarUrl?: string | null;
+
+  @Prop({
+    required: true,
+    type: String,
+    enum: Object.values(OfficialRole),
+  })
+  role: OfficialRole;
+
+  @Prop({
+    required: true,
+    type: String,
+    enum: Object.values(OfficialInviteStatus),
+    default: OfficialInviteStatus.ACTIVE,
+  })
+  status: OfficialInviteStatus;
+
+  @Prop({ type: Date, default: () => new Date() })
+  addedAt: Date;
+}
+
+export const MatchOfficialInviteSchema =
+  SchemaFactory.createForClass(MatchOfficialInvite);
 
 @Schema({ _id: false })
 export class MatchTeamSlot {
@@ -85,8 +152,8 @@ export const MatchTeamSlotSchema = SchemaFactory.createForClass(MatchTeamSlot);
 
 @Schema({ _id: false })
 export class MatchVenue {
-  @Prop({ required: true, type: String })
-  ground: string;
+  @Prop({ required: false, type: String, default: null })
+  ground?: string | null;
 
   @Prop({ type: String, default: null })
   groundName?: string | null;
@@ -271,6 +338,12 @@ export class Match {
 
   @Prop({ type: MatchOfficialsSchema, default: () => ({}) })
   officials: MatchOfficials;
+
+  @Prop({ type: [MatchOfficialInviteSchema], default: [] })
+  scorers: MatchOfficialInvite[];
+
+  @Prop({ type: [MatchOfficialInviteSchema], default: [] })
+  officialInvites: MatchOfficialInvite[];
 
   @Prop({ type: MatchTossSchema, default: () => ({}) })
   toss: MatchToss;

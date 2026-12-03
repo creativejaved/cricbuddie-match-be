@@ -27,7 +27,9 @@ import { AddMemberDto } from './dto/add-member.dto';
 import {
   InvitationAction,
   RespondInvitationDto,
+  RespondTeamInviteDto,
 } from './dto/respond-invitation.dto';
+import { PersonnelResponseAction } from '../tournaments/dto/manage-personnel.dto';
 import { RequestAction, RespondRequestDto } from './dto/respond-request.dto';
 import {
   QueryRosterStatus,
@@ -935,7 +937,9 @@ export class TeamsService {
     );
 
     const targetRole = dto.squadRole || SquadRole.PLAYER;
-    const isDirectAdd = snapshot.allowDirectTeamAdd === true;
+    const isDirectAdd =
+      dto.targetUserId === requesterUserId ||
+      snapshot.allowDirectTeamAdd !== false;
 
     const newStatus = isDirectAdd
       ? MembershipStatus.ACTIVE
@@ -987,15 +991,28 @@ export class TeamsService {
       });
     }
 
-    // Notify added player
+    // Notify added or invited player
     await this.notificationProducerService.emit(
-      {
-        userId: dto.targetUserId,
-        type: NotificationType.TEAM_INVITE,
-        title: 'Added to Team',
-        body: `You were added to ${team.name}`,
-        data: { teamId: team._id.toString() },
-      },
+      isDirectAdd
+        ? {
+            userId: dto.targetUserId,
+            type: NotificationType.TEAM_INVITE,
+            title: 'Added to Team',
+            body: `You were added to ${team.name}`,
+            data: { teamId: team._id.toString() },
+          }
+        : {
+            userId: dto.targetUserId,
+            type: NotificationType.TEAM_INVITE,
+            title: 'Team Invitation',
+            body: `You have been invited to join ${team.name}`,
+            actionStatus: 'PENDING',
+            data: {
+              teamId: team._id.toString(),
+              userId: dto.targetUserId,
+              membershipId: member._id?.toString(),
+            },
+          },
       requesterUserId,
     );
 
@@ -1003,7 +1020,49 @@ export class TeamsService {
   }
 
   /**
-   * 9. Respond to pending invitation (Target Player only)
+   * Shared helper to approve or decline a pending player team invitation
+   */
+  private async applyTeamInvitationResponse(
+    membership: TeamMemberDocument,
+    userId: string,
+    actionStatus: 'APPROVED' | 'DECLINED',
+  ) {
+    const teamIdStr = membership.teamId.toString();
+
+    if (actionStatus === 'APPROVED') {
+      membership.status = MembershipStatus.ACTIVE;
+      membership.joinedAt = new Date();
+      await membership.save();
+
+      await this.teamModel.findByIdAndUpdate(membership.teamId, {
+        $inc: { activeMemberCount: 1 },
+      });
+
+      await this.notificationProducerService.resolveNotification({
+        type: NotificationType.TEAM_INVITE,
+        matchData: { teamId: teamIdStr, userId },
+        actionStatus: 'APPROVED',
+      });
+
+      return membership;
+    }
+
+    // Delete record to free unique index { teamId: 1, userId: 1 }
+    await this.teamMemberModel.findByIdAndDelete(membership._id);
+
+    await this.notificationProducerService.resolveNotification({
+      type: NotificationType.TEAM_INVITE,
+      matchData: { teamId: teamIdStr, userId },
+      actionStatus: 'DECLINED',
+    });
+
+    return {
+      message: 'Invitation declined successfully',
+    };
+  }
+
+  /**
+   * 9. Respond to pending invitation by membershipId (Target Player only)
    * Deletes record on REJECT so player can be re-invited in future
    */
   async respondToInvitation(
@@ -1032,23 +1091,41 @@ export class TeamsService {
       );
     }
 
-    if (dto.action === InvitationAction.ACCEPT) {
-      membership.status = MembershipStatus.ACTIVE;
-      membership.joinedAt = new Date();
-      await membership.save();
+    const actionStatus =
+      dto.action === InvitationAction.ACCEPT ? 'APPROVED' : 'DECLINED';
+    return this.applyTeamInvitationResponse(membership, userId, actionStatus);
+  }
 
-      await this.teamModel.findByIdAndUpdate(membership.teamId, {
-        $inc: { activeMemberCount: 1 },
-      });
-
-      return membership;
-    } else {
-      // Delete record to free unique index { teamId: 1, userId: 1 }
-      await this.teamMemberModel.findByIdAndDelete(membership._id);
-      return {
-        message: 'Invitation declined successfully',
-      };
+  /**
+   * 9b. Respond to pending team invite by teamId (APPROVED | DECLINED)
+   */
+  async respondToTeamInvite(
+    teamId: string,
+    userId: string,
+    dto: RespondTeamInviteDto,
+  ) {
+    if (!Types.ObjectId.isValid(teamId)) {
+      throw new BadRequestException('Invalid team ID format');
     }
+
+    const membership = await this.teamMemberModel.findOne({
+      teamId: new Types.ObjectId(teamId),
+      userId: new Types.ObjectId(userId),
+    });
+
+    if (!membership) {
+      throw new NotFoundException('Pending team invitation not found');
+    }
+
+    if (membership.status !== MembershipStatus.PENDING_PLAYER) {
+      throw new BadRequestException(
+        `Cannot respond to invitation with status: ${membership.status}`,
+      );
+    }
+
+    const actionStatus =
+      dto.action === PersonnelResponseAction.APPROVED ? 'APPROVED' : 'DECLINED';
+    return this.applyTeamInvitationResponse(membership, userId, actionStatus);
   }
 
   /**

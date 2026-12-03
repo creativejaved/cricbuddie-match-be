@@ -10,6 +10,11 @@ export enum NotificationType {
   ADDED_TO_TOURNAMENT = 'ADDED_TO_TOURNAMENT',
   ADDED_TO_MATCH = 'ADDED_TO_MATCH',
   MATCH_START = 'MATCH_START',
+  TOURNAMENT_SCORER_INVITE = 'TOURNAMENT_SCORER_INVITE',
+  TOURNAMENT_OFFICIAL_INVITE = 'TOURNAMENT_OFFICIAL_INVITE',
+  TOURNAMENT_EXPERT_INVITE = 'TOURNAMENT_EXPERT_INVITE',
+  MATCH_OFFICIAL_INVITE = 'MATCH_OFFICIAL_INVITE',
+  MATCH_EXPERT_INVITE = 'MATCH_EXPERT_INVITE',
 }
 
 export interface NotificationJobPayload {
@@ -17,6 +22,7 @@ export interface NotificationJobPayload {
   type: NotificationType;
   title: string;
   body: string;
+  actionStatus?: 'PENDING' | 'APPROVED' | 'DECLINED';
   data?: Record<string, any>;
 }
 

@@ -4,14 +4,22 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import {
+  AUTHORIZED_INVITE_STATUSES,
   Match,
   MatchDocument,
   MatchStatus,
+  OfficialRole,
+  TossDecision,
 } from '../../schemas/match.schema';
+import {
+  Tournament,
+  TournamentDocument,
+} from '../../schemas/tournament.schema';
 import {
   BatterLine,
   BowlerLine,
@@ -41,6 +49,9 @@ export class ScoringService {
     private readonly inningModel: Model<InningDocument>,
     @InjectModel(Ball.name)
     private readonly ballModel: Model<BallDocument>,
+    @Optional()
+    @InjectModel(Tournament.name)
+    private readonly tournamentModel?: Model<TournamentDocument>,
   ) {}
 
   /**
@@ -56,13 +67,284 @@ export class ScoringService {
    * Helper to verify if user has authority to score this match
    */
   public isAuthorizedScorer(match: MatchDocument, userId: string): boolean {
-    const isCreator = match.createdBy.toString() === userId;
+    const isCreator =
+      match.createdBy?.toString() === userId ||
+      (match as any).organizerId?.toString() === userId;
     const isScorer =
       match.officials?.scorerIds?.some((id) => id.toString() === userId) ||
       match.officials?.scorerId?.toString() === userId;
     const isActiveScorer =
       match.officials?.activeScorerId?.toString() === userId;
-    return isCreator || isScorer || isActiveScorer;
+    const isAuthorizedScorerEntry =
+      Array.isArray((match as any).scorers) &&
+      (match as any).scorers.some(
+        (s: any) =>
+          s.userId?.toString() === userId &&
+          AUTHORIZED_INVITE_STATUSES.includes(s.status),
+      );
+    const isAuthorizedOfficialScorer =
+      Array.isArray((match as any).officialInvites) &&
+      (match as any).officialInvites.some(
+        (o: any) =>
+          o.userId?.toString() === userId &&
+          o.role === OfficialRole.SCORER &&
+          AUTHORIZED_INVITE_STATUSES.includes(o.status),
+      );
+    return (
+      isCreator ||
+      isScorer ||
+      isActiveScorer ||
+      isAuthorizedScorerEntry ||
+      isAuthorizedOfficialScorer
+    );
+  }
+
+  /**
+   * Check match-level scorer authority plus tournament-level approved scorers
+   */
+  public async hasScoringAuthority(
+    match: MatchDocument,
+    userId: string,
+  ): Promise<boolean> {
+    if (this.isAuthorizedScorer(match, userId)) {
+      return true;
+    }
+
+    if (!match.tournamentId || !this.tournamentModel || !userId) {
+      return false;
+    }
+
+    const userMatchers: Array<Types.ObjectId | string> = Types.ObjectId.isValid(
+      userId,
+    )
+      ? [new Types.ObjectId(userId), userId]
+      : [userId];
+
+    const authorizedTournament = await this.tournamentModel.exists({
+      _id: match.tournamentId,
+      $or: [
+        { organizerId: { $in: userMatchers } },
+        { adminIds: { $in: userMatchers } },
+        {
+          scorers: {
+            $elemMatch: {
+              userId: { $in: userMatchers },
+              status: { $in: AUTHORIZED_INVITE_STATUSES },
+            },
+          },
+        },
+        {
+          officials: {
+            $elemMatch: {
+              userId: { $in: userMatchers },
+              role: OfficialRole.SCORER,
+              status: { $in: AUTHORIZED_INVITE_STATUSES },
+            },
+          },
+        },
+      ],
+    });
+
+    return Boolean(authorizedTournament);
+  }
+
+  private isDuplicateKeyError(error: any): boolean {
+    if (!error) return false;
+    if (error.code === 11000) return true;
+    if (
+      Array.isArray(error.writeErrors) &&
+      error.writeErrors.length > 0 &&
+      error.writeErrors.every((we: any) => we?.code === 11000)
+    ) {
+      return true;
+    }
+    return typeof error.message === 'string' && error.message.includes('E11000');
+  }
+
+  private resolveInningsTeamsFromToss(match: MatchDocument): {
+    battingTeamId: Types.ObjectId;
+    bowlingTeamId: Types.ObjectId;
+  } {
+    const wonByTeamId = match.toss?.wonByTeamId;
+    const decision = match.toss?.decision;
+    if (!wonByTeamId || !decision) {
+      throw new BadRequestException('Record the toss before scoring');
+    }
+
+    const isTeamA = match.teamA.teamId.equals(wonByTeamId);
+    const teamABatsFirst =
+      (isTeamA && decision === TossDecision.BAT) ||
+      (!isTeamA && decision === TossDecision.BOWL);
+
+    return {
+      battingTeamId: teamABatsFirst ? match.teamA.teamId : match.teamB.teamId,
+      bowlingTeamId: teamABatsFirst ? match.teamB.teamId : match.teamA.teamId,
+    };
+  }
+
+  private async ensureInningAndLiveStatus(
+    match: MatchDocument,
+    inningsNumber: number,
+    firstEvent?: { strikerId: string; nonStrikerId: string; bowlerId: string },
+  ): Promise<InningDocument> {
+    if (
+      match.status === MatchStatus.COMPLETED ||
+      match.status === MatchStatus.ABANDONED
+    ) {
+      throw new BadRequestException(
+        `Cannot score deliveries when match status is ${match.status}`,
+      );
+    }
+
+    let inning = await this.inningModel.findOne({
+      matchId: match._id,
+      inningsNumber,
+    });
+
+    const isPreLiveStatus = match.status !== MatchStatus.LIVE;
+    let inningModified = false;
+
+    if (!inning || isPreLiveStatus) {
+      const canAutoStartStatus =
+        match.status === MatchStatus.LIVE ||
+        match.status === MatchStatus.TOSS ||
+        match.status === MatchStatus.INNINGS_BREAK ||
+        match.status === MatchStatus.SCHEDULED ||
+        (match.status as string) === 'UPCOMING';
+
+      if (!canAutoStartStatus) {
+        throw new BadRequestException(
+          `Cannot score deliveries when match status is ${match.status}`,
+        );
+      }
+
+      if (!inning) {
+        if (
+          !match.teamA?.playingXI?.length ||
+          match.teamA.playingXI.length < 2 ||
+          !match.teamB?.playingXI?.length ||
+          match.teamB.playingXI.length < 2
+        ) {
+          throw new BadRequestException(
+            'Set Playing XI for both teams before scoring',
+          );
+        }
+
+        if (inningsNumber === 1) {
+          const { battingTeamId, bowlingTeamId } =
+            this.resolveInningsTeamsFromToss(match);
+          inning = new this.inningModel({
+            matchId: match._id,
+            inningsNumber: 1,
+            battingTeamId,
+            bowlingTeamId,
+            isCompleted: false,
+            totalRuns: 0,
+            totalWickets: 0,
+            legalBallsBowled: 0,
+            extras: { wides: 0, noBalls: 0, byes: 0, legByes: 0, penalty: 0 },
+            currentState: { currentOverNumber: 1 },
+            battingCard: [],
+            bowlingCard: [],
+            fallOfWickets: [],
+          });
+          inningModified = true;
+        } else if (inningsNumber === 2) {
+          const inning1 = await this.inningModel.findOne({
+            matchId: match._id,
+            inningsNumber: 1,
+          });
+          if (!inning1) {
+            throw new BadRequestException(
+              'Innings 1 must be initialized before scoring Innings 2',
+            );
+          }
+          if (!inning1.isCompleted) {
+            inning1.isCompleted = true;
+            await inning1.save();
+          }
+          inning = new this.inningModel({
+            matchId: match._id,
+            inningsNumber: 2,
+            battingTeamId: inning1.bowlingTeamId,
+            bowlingTeamId: inning1.battingTeamId,
+            targetRuns: (inning1.totalRuns || 0) + 1,
+            isCompleted: false,
+            totalRuns: 0,
+            totalWickets: 0,
+            legalBallsBowled: 0,
+            extras: { wides: 0, noBalls: 0, byes: 0, legByes: 0, penalty: 0 },
+            currentState: { currentOverNumber: 1 },
+            battingCard: [],
+            bowlingCard: [],
+            fallOfWickets: [],
+          });
+          inningModified = true;
+        } else {
+          throw new NotFoundException(
+            `Innings ${inningsNumber} not found for this match`,
+          );
+        }
+      }
+
+      if (isPreLiveStatus) {
+        if (inning.isCompleted) {
+          throw new BadRequestException(
+            'Innings is already completed. No further deliveries can be recorded.',
+          );
+        }
+
+        if (inningsNumber === 1 && (!match.toss?.wonByTeamId || !match.toss?.decision)) {
+          throw new BadRequestException('Record the toss before scoring');
+        }
+
+        if (!inning.currentState) {
+          inning.currentState = { currentOverNumber: 1 };
+        }
+        const hasOpenersAndBowler = Boolean(
+          inning.currentState.strikerId &&
+            inning.currentState.nonStrikerId &&
+            inning.currentState.currentBowlerId,
+        );
+        if (!hasOpenersAndBowler) {
+          if (
+            firstEvent?.strikerId &&
+            firstEvent?.nonStrikerId &&
+            firstEvent?.bowlerId
+          ) {
+            inning.currentState.strikerId =
+              inning.currentState.strikerId ||
+              new Types.ObjectId(firstEvent.strikerId);
+            inning.currentState.nonStrikerId =
+              inning.currentState.nonStrikerId ||
+              new Types.ObjectId(firstEvent.nonStrikerId);
+            inning.currentState.currentBowlerId =
+              inning.currentState.currentBowlerId ||
+              new Types.ObjectId(firstEvent.bowlerId);
+            inningModified = true;
+          } else {
+            throw new BadRequestException(
+              'Set opening striker, non-striker, and bowler before scoring',
+            );
+          }
+        }
+
+        if (inningModified) {
+          if (typeof inning.markModified === 'function') {
+            inning.markModified('currentState');
+          }
+          await inning.save();
+        }
+
+        match.status = MatchStatus.LIVE;
+        match.currentInningsNumber = inningsNumber;
+        await match.save();
+      } else if (inningModified) {
+        await inning.save();
+      }
+    }
+
+    return inning;
   }
 
   /**
@@ -78,41 +360,157 @@ export class ScoringService {
       throw new NotFoundException('Match not found');
     }
 
-    if (!this.isAuthorizedScorer(match, userId)) {
+    if (!(await this.hasScoringAuthority(match, userId))) {
       throw new ForbiddenException(
         'You do not have authorization to score deliveries for this match',
       );
     }
 
-    // 1. Identify which clientEventIds already exist for this match
-    const clientEventIds = dto.events.map((e) => e.clientEventId);
-    const existingBalls = await this.ballModel
-      .find(
-        {
-          matchId: match._id,
-          clientEventId: { $in: clientEventIds },
-        },
-        { clientEventId: 1 },
-      )
-      .lean();
+    // 1. Normalize and deduplicate incoming batch & existing deliveries
+    const seenBatchIds = new Set<string>();
+    const normalizedEvents: Array<{
+      clientEventId: string;
+      sequenceNumber?: number;
+      overNumber: number;
+      legalBallInOver: number;
+      bowlerId: string;
+      strikerId: string;
+      nonStrikerId: string;
+      runsOffBat: number;
+      extraType: ExtraType;
+      extraRuns: number;
+      isLegalDelivery: boolean;
+      isBoundaryFour: boolean;
+      isBoundarySix: boolean;
+      wicket?: SyncBallsDto['events'][number]['wicket'];
+      recordedAt: string;
+    }> = [];
+    let batchDuplicateCount = 0;
+
+    for (const e of dto.events) {
+      const clientEventId = (e.clientEventId || e.clientDeliveryId || '').trim();
+      if (!clientEventId || seenBatchIds.has(clientEventId)) {
+        batchDuplicateCount += 1;
+        continue;
+      }
+      seenBatchIds.add(clientEventId);
+
+      const extraType = e.extraType || ExtraType.NONE;
+      const isLegalDelivery =
+        typeof e.isLegalDelivery === 'boolean'
+          ? e.isLegalDelivery
+          : extraType !== ExtraType.WIDE &&
+            extraType !== ExtraType.NO_BALL &&
+            extraType !== ExtraType.PENALTY;
+
+      normalizedEvents.push({
+        clientEventId,
+        sequenceNumber: e.sequenceNumber,
+        overNumber: e.overNumber,
+        legalBallInOver: e.legalBallInOver ?? e.ballInOver ?? 0,
+        bowlerId: e.bowlerId,
+        strikerId: e.strikerId,
+        nonStrikerId: e.nonStrikerId,
+        runsOffBat: e.runsOffBat ?? 0,
+        extraType,
+        extraRuns: e.extraRuns ?? 0,
+        isLegalDelivery,
+        isBoundaryFour: Boolean(e.isBoundaryFour),
+        isBoundarySix: Boolean(e.isBoundarySix),
+        wicket: e.wicket,
+        recordedAt: e.recordedAt || new Date().toISOString(),
+      });
+    }
+
+    const clientEventIds = normalizedEvents.map((e) => e.clientEventId);
+    const seqNumbers = normalizedEvents
+      .map((e) => e.sequenceNumber)
+      .filter((seq): seq is number => typeof seq === 'number');
+    const legalSlots = normalizedEvents
+      .filter((e) => e.isLegalDelivery)
+      .map((e) => ({
+        overNumber: e.overNumber,
+        legalBallInOver: e.legalBallInOver,
+      }));
+
+    const dedupeOr: Record<string, any>[] = [
+      { clientEventId: { $in: clientEventIds } },
+    ];
+    if (seqNumbers.length > 0) {
+      dedupeOr.push({
+        inningsNumber: dto.inningsNumber,
+        sequenceNumber: { $in: seqNumbers },
+        isUndone: false,
+      });
+    }
+    if (legalSlots.length > 0) {
+      dedupeOr.push({
+        inningsNumber: dto.inningsNumber,
+        isUndone: false,
+        isLegalDelivery: true,
+        $or: legalSlots,
+      });
+    }
+
+    const existingBalls =
+      clientEventIds.length > 0
+        ? await this.ballModel
+            .find(
+              {
+                matchId: match._id,
+                $or: dedupeOr,
+              },
+              {
+                clientEventId: 1,
+                sequenceNumber: 1,
+                overNumber: 1,
+                legalBallInOver: 1,
+                isLegalDelivery: 1,
+                isUndone: 1,
+              },
+            )
+            .lean()
+        : [];
 
     const existingIdSet = new Set(existingBalls.map((b) => b.clientEventId));
-    const newEvents = dto.events.filter(
-      (e) => !existingIdSet.has(e.clientEventId),
+    const existingSeqSet = new Set(
+      existingBalls
+        .filter((b) => b.isUndone === false && typeof b.sequenceNumber === 'number')
+        .map((b) => b.sequenceNumber),
     );
-    const duplicateCount = dto.events.length - newEvents.length;
+    const existingLegalSlotSet = new Set(
+      existingBalls
+        .filter((b) => b.isUndone === false && b.isLegalDelivery === true)
+        .map((b) => `${b.overNumber}:${b.legalBallInOver}`),
+    );
 
-    // Check if innings is completed before inserting new events
-    if (newEvents.length > 0) {
-      const inning = await this.inningModel.findOne({
-        matchId: match._id,
-        inningsNumber: dto.inningsNumber,
-      });
-      if (!inning) {
-        throw new NotFoundException(
-          `Innings ${dto.inningsNumber} not found for this match`,
-        );
+    const newEvents = normalizedEvents.filter((e) => {
+      if (existingIdSet.has(e.clientEventId)) return false;
+      if (
+        typeof e.sequenceNumber === 'number' &&
+        existingSeqSet.has(e.sequenceNumber)
+      ) {
+        return false;
       }
+      if (
+        e.isLegalDelivery &&
+        existingLegalSlotSet.has(`${e.overNumber}:${e.legalBallInOver}`)
+      ) {
+        return false;
+      }
+      return true;
+    });
+
+    let duplicateCount =
+      batchDuplicateCount + (normalizedEvents.length - newEvents.length);
+
+    // 2. Ensure match status/innings prerequisites and check innings completion before inserting
+    if (newEvents.length > 0) {
+      const inning = await this.ensureInningAndLiveStatus(
+        match,
+        dto.inningsNumber,
+        newEvents[0],
+      );
 
       const ballsPerOver = match.ballsPerOver || 6;
       const oversPerInnings = match.oversPerInnings || 20;
@@ -135,66 +533,104 @@ export class ScoringService {
       }
     }
 
-    // 2. Insert new events
-    if (newEvents.length > 0) {
-      const ballDocs = newEvents.map((e) => ({
-        matchId: match._id,
-        inningsNumber: dto.inningsNumber,
-        clientEventId: e.clientEventId,
-        sequenceNumber: e.sequenceNumber,
-        overNumber: e.overNumber,
-        legalBallInOver: e.legalBallInOver,
-        bowlerId: new Types.ObjectId(e.bowlerId),
-        strikerId: new Types.ObjectId(e.strikerId),
-        nonStrikerId: new Types.ObjectId(e.nonStrikerId),
-        runsOffBat: e.runsOffBat ?? 0,
-        extraType: e.extraType || ExtraType.NONE,
-        extraRuns: e.extraRuns ?? 0,
-        isLegalDelivery: e.isLegalDelivery,
-        isBoundaryFour: Boolean(e.isBoundaryFour),
-        isBoundarySix: Boolean(e.isBoundarySix),
-        wicket: {
-          isWicket: Boolean(e.wicket?.isWicket),
-          dismissalType: e.wicket?.dismissalType || null,
-          dismissedPlayerId: e.wicket?.dismissedPlayerId
-            ? new Types.ObjectId(e.wicket.dismissedPlayerId)
-            : null,
-          fielderId: e.wicket?.fielderId
-            ? new Types.ObjectId(e.wicket.fielderId)
-            : null,
-        },
-        isUndone: false,
-        recordedAt: new Date(e.recordedAt),
-      }));
+    // 3. Insert new events (handling concurrent E11000 duplicate-key races idempotently)
+    let nextSequence = (match.lastSyncedSequence || 0) + 1;
+    let syncedCount = 0;
 
-      await this.ballModel.insertMany(ballDocs, { ordered: false });
+    if (newEvents.length > 0) {
+      const ballDocs = newEvents.map((e) => {
+        const sequenceNumber =
+          typeof e.sequenceNumber === 'number'
+            ? e.sequenceNumber
+            : nextSequence++;
+        if (sequenceNumber >= nextSequence) {
+          nextSequence = sequenceNumber + 1;
+        }
+        return {
+          matchId: match._id,
+          inningsNumber: dto.inningsNumber,
+          clientEventId: e.clientEventId,
+          sequenceNumber,
+          overNumber: e.overNumber,
+          legalBallInOver: e.legalBallInOver,
+          bowlerId: new Types.ObjectId(e.bowlerId),
+          strikerId: new Types.ObjectId(e.strikerId),
+          nonStrikerId: new Types.ObjectId(e.nonStrikerId),
+          runsOffBat: e.runsOffBat,
+          extraType: e.extraType,
+          extraRuns: e.extraRuns,
+          isLegalDelivery: e.isLegalDelivery,
+          isBoundaryFour: e.isBoundaryFour,
+          isBoundarySix: e.isBoundarySix,
+          wicket: {
+            isWicket: Boolean(e.wicket?.isWicket),
+            dismissalType: e.wicket?.dismissalType || null,
+            dismissedPlayerId: e.wicket?.dismissedPlayerId
+              ? new Types.ObjectId(e.wicket.dismissedPlayerId)
+              : null,
+            fielderId: e.wicket?.fielderId
+              ? new Types.ObjectId(e.wicket.fielderId)
+              : null,
+          },
+          isUndone: false,
+          recordedAt: new Date(e.recordedAt),
+        };
+      });
+
+      try {
+        await this.ballModel.insertMany(ballDocs, { ordered: false });
+        syncedCount = ballDocs.length;
+      } catch (error: any) {
+        if (this.isDuplicateKeyError(error)) {
+          const dupErrors = Array.isArray(error?.writeErrors)
+            ? error.writeErrors.length
+            : ballDocs.length;
+          syncedCount = Math.max(0, ballDocs.length - dupErrors);
+          duplicateCount += ballDocs.length - syncedCount;
+          this.logger.warn(
+            `Idempotent duplicate delivery suppressed during syncBalls for match ${matchId}`,
+          );
+        } else {
+          throw error;
+        }
+      }
     }
 
-    // 3. Deterministically recompute innings state from active deliveries
+    // 4. Deterministically recompute innings state from active deliveries
     const recomputeResult = await this.recomputeInningsState(
       match._id,
       dto.inningsNumber,
     );
+    const updatedMatch = recomputeResult?.match || match;
 
-    // 4. Update last synced sequence if any
-    const maxSeq = Math.max(
-      match.lastSyncedSequence,
-      ...dto.events.map((e) => e.sequenceNumber),
+    // 5. Update last synced sequence if any
+    const maxEventSeq = normalizedEvents.reduce(
+      (max, e, idx) =>
+        Math.max(
+          max,
+          typeof e.sequenceNumber === 'number'
+            ? e.sequenceNumber
+            : (updatedMatch.lastSyncedSequence || 0) + idx + 1,
+        ),
+      updatedMatch.lastSyncedSequence || 0,
     );
-    if (maxSeq > match.lastSyncedSequence) {
-      match.lastSyncedSequence = maxSeq;
-      await match.save();
+    if (maxEventSeq > (updatedMatch.lastSyncedSequence || 0)) {
+      updatedMatch.lastSyncedSequence = maxEventSeq;
+      await updatedMatch.save();
     }
 
     return {
-      syncedCount: newEvents.length,
+      syncedCount,
       duplicateCount,
-      inning: recomputeResult?.inning,
+      inning: recomputeResult?.inning ?? null,
+      match: updatedMatch,
       matchSummary: {
-        currentInningsNumber: match.currentInningsNumber,
-        teamA: match.teamA,
-        teamB: match.teamB,
-        lastSyncedSequence: match.lastSyncedSequence,
+        _id: updatedMatch._id,
+        status: updatedMatch.status,
+        currentInningsNumber: updatedMatch.currentInningsNumber,
+        teamA: updatedMatch.teamA,
+        teamB: updatedMatch.teamB,
+        lastSyncedSequence: updatedMatch.lastSyncedSequence,
       },
     };
   }
@@ -212,7 +648,7 @@ export class ScoringService {
       throw new NotFoundException('Match not found');
     }
 
-    if (!this.isAuthorizedScorer(match, userId)) {
+    if (!(await this.hasScoringAuthority(match, userId))) {
       throw new ForbiddenException(
         'You do not have authorization to undo deliveries for this match',
       );
@@ -336,7 +772,7 @@ export class ScoringService {
       throw new NotFoundException('Match not found');
     }
 
-    if (!this.isAuthorizedScorer(match, userId)) {
+    if (!(await this.hasScoringAuthority(match, userId))) {
       throw new ForbiddenException(
         'You do not have authorization to update innings state for this match',
       );

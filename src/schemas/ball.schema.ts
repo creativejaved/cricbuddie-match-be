@@ -110,10 +110,10 @@ export const BallSchema = SchemaFactory.createForClass(Ball);
 // Unique compound index on matchId and clientEventId (idempotent deduplication for mobile sync)
 BallSchema.index({ matchId: 1, clientEventId: 1 }, { unique: true });
 
-// Unique compound index on matchId, inningsNumber and sequenceNumber
+// Unique compound index on matchId, inningsNumber and sequenceNumber for active deliveries
 BallSchema.index(
   { matchId: 1, inningsNumber: 1, sequenceNumber: 1 },
-  { unique: true },
+  { unique: true, partialFilterExpression: { isUndone: false } },
 );
 
 // Compound query index for fast state recomputation

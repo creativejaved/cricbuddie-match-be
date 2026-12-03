@@ -1,17 +1,21 @@
 import {
   Body,
   Controller,
+  Delete,
   Get,
   Param,
   Patch,
   Post,
   Query,
+  Req,
+  UnauthorizedException,
   UseGuards,
 } from '@nestjs/common';
 import {
   ApiBearerAuth,
   ApiOperation,
   ApiParam,
+  ApiQuery,
   ApiResponse,
   ApiTags,
 } from '@nestjs/swagger';
@@ -25,16 +29,29 @@ import { UpdateMatchOfficialsDto } from './dto/update-match-officials.dto';
 import { AssignScorerDto } from './dto/assign-scorer.dto';
 import { StartMatchDto } from './dto/start-match.dto';
 import { StartNextInningsDto } from './dto/start-next-innings.dto';
+import {
+  InviteMatchOfficialDto,
+  RespondMatchOfficialInviteDto,
+} from './dto/invite-match-official.dto';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { OptionalJwtAuthGuard } from '../../common/guards/optional-jwt-auth.guard';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { ObjectIdValidationPipe } from '../../common/pipes/object-id-validation.pipe';
-import { MatchStatus } from '../../schemas/match.schema';
+import { MatchStatus, OfficialRole } from '../../schemas/match.schema';
 
 @ApiTags('Matches')
 @Controller('matches')
 export class MatchesController {
   constructor(private readonly matchesService: MatchesService) {}
+
+  private extractUserId(req: any): string {
+    const userId =
+      req?.user?.userId || req?.user?.sub || req?.user?._id?.toString();
+    if (!userId) {
+      throw new UnauthorizedException('Authenticated user ID not found');
+    }
+    return String(userId);
+  }
 
   /**
    * 1. Schedule a new cricket match
@@ -241,5 +258,91 @@ export class MatchesController {
     @Body() dto: StartMatchDto,
   ) {
     return this.matchesService.startMatch(matchId, userId, dto);
+  }
+
+  /**
+   * 11. Invite or directly add a match official/scorer (respects allowDirectTeamAdd)
+   */
+  @Post(':matchId/officials')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth('JWT-auth')
+  @ApiOperation({
+    summary:
+      'Add/invite a match official or scorer (direct ACTIVE if allowDirectAssignment!==false, otherwise PENDING + MATCH_EXPERT_INVITE)',
+  })
+  @ApiParam({ name: 'matchId', example: '672000000000000000000050' })
+  inviteOfficial(
+    @Param('matchId', ObjectIdValidationPipe) matchId: string,
+    @CurrentUser('userId') userId: string,
+    @Body() dto: InviteMatchOfficialDto,
+  ) {
+    return this.matchesService.inviteOfficial(matchId, userId, dto);
+  }
+
+  /**
+   * 11b. Unified respond endpoint for match scorer/official invites
+   */
+  @Patch(':matchId/invites/respond')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth('JWT-auth')
+  @ApiOperation({
+    summary:
+      'Accept or decline a pending match official/scorer invite (sets ACTIVE or removes on DECLINED)',
+  })
+  @ApiParam({ name: 'matchId', example: '672000000000000000000050' })
+  respondToExpertInvite(
+    @Param('matchId', ObjectIdValidationPipe) matchId: string,
+    @Req() req: any,
+    @Body() dto: RespondMatchOfficialInviteDto,
+  ) {
+    return this.matchesService.respondToOfficialInvite(
+      matchId,
+      this.extractUserId(req),
+      dto,
+    );
+  }
+
+  /**
+   * 12. Respond to a pending match official/scorer invitation
+   */
+  @Patch(':matchId/officials/respond')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth('JWT-auth')
+  @ApiOperation({ summary: 'Accept or decline a pending match official/scorer invite' })
+  @ApiParam({ name: 'matchId', example: '672000000000000000000050' })
+  respondToOfficialInvite(
+    @Param('matchId', ObjectIdValidationPipe) matchId: string,
+    @Req() req: any,
+    @Body() dto: RespondMatchOfficialInviteDto,
+  ) {
+    return this.matchesService.respondToOfficialInvite(
+      matchId,
+      this.extractUserId(req),
+      dto,
+    );
+  }
+
+  /**
+   * 13. Remove a match official/scorer invite or assignment
+   */
+  @Delete(':matchId/officials/:userId')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth('JWT-auth')
+  @ApiOperation({ summary: 'Remove a match official or pending invite' })
+  @ApiParam({ name: 'matchId', example: '672000000000000000000050' })
+  @ApiParam({ name: 'userId', example: '672000000000000000000055' })
+  @ApiQuery({ name: 'role', enum: OfficialRole, required: false })
+  removeOfficialInvite(
+    @Param('matchId', ObjectIdValidationPipe) matchId: string,
+    @Param('userId', ObjectIdValidationPipe) targetUserId: string,
+    @CurrentUser('userId') userId: string,
+    @Query('role') role?: OfficialRole,
+  ) {
+    return this.matchesService.removeOfficialInvite(
+      matchId,
+      targetUserId,
+      userId,
+      role,
+    );
   }
 }

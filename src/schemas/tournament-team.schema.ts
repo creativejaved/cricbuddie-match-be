@@ -22,6 +22,9 @@ export class TournamentTeamSnapshot {
 
   @Prop({ type: String, default: null })
   city?: string | null;
+
+  @Prop({ type: String, default: null })
+  captainName?: string | null;
 }
 
 export const TournamentTeamSnapshotSchema =

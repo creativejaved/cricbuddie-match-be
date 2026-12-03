@@ -20,7 +20,10 @@ import { IdentityClientService } from '../identity-client/identity-client.servic
 import { S3Service } from '../media/s3.service';
 import { NotificationProducerService } from '../notifications-producer/notifications-producer.service';
 import { NotificationType } from '../notifications-producer/notifications-producer.constants';
-import { InvitationAction } from './dto/respond-invitation.dto';
+import {
+  InvitationAction,
+} from './dto/respond-invitation.dto';
+import { PersonnelResponseAction } from '../tournaments/dto/manage-personnel.dto';
 import { RequestAction } from './dto/respond-request.dto';
 import { QueryRosterStatus } from './dto/query-team-members.dto';
 
@@ -702,6 +705,79 @@ describe('TeamsService', () => {
 
       expect(result.status).toBe(MembershipStatus.PENDING_PLAYER);
       expect(mockTeamModel.findByIdAndUpdate).not.toHaveBeenCalled();
+      expect(mockNotificationProducerService.emit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          userId: playerId.toString(),
+          type: NotificationType.TEAM_INVITE,
+          actionStatus: 'PENDING',
+          data: expect.objectContaining({
+            teamId: teamId.toString(),
+            userId: playerId.toString(),
+          }),
+        }),
+        ownerId.toString(),
+      );
+    });
+  });
+
+  describe('respondToTeamInvite', () => {
+    it('should approve pending team invite and resolve TEAM_INVITE notification', async () => {
+      const membershipDoc = {
+        _id: new Types.ObjectId(),
+        teamId,
+        userId: playerId,
+        status: MembershipStatus.PENDING_PLAYER,
+        save: jest.fn<any>().mockResolvedValue(true),
+      };
+      mockTeamMemberModel.findOne = jest.fn().mockResolvedValue(membershipDoc);
+
+      const result = (await service.respondToTeamInvite(
+        teamId.toString(),
+        playerId.toString(),
+        { action: PersonnelResponseAction.APPROVED },
+      )) as any;
+
+      expect(result.status).toBe(MembershipStatus.ACTIVE);
+      expect(mockTeamModel.findByIdAndUpdate).toHaveBeenCalledWith(teamId, {
+        $inc: { activeMemberCount: 1 },
+      });
+      expect(mockNotificationProducerService.resolveNotification).toHaveBeenCalledWith({
+        type: NotificationType.TEAM_INVITE,
+        matchData: {
+          teamId: teamId.toString(),
+          userId: playerId.toString(),
+        },
+        actionStatus: 'APPROVED',
+      });
+    });
+
+    it('should decline pending team invite, delete record, and resolve TEAM_INVITE notification', async () => {
+      const membershipDoc = {
+        _id: new Types.ObjectId(),
+        teamId,
+        userId: playerId,
+        status: MembershipStatus.PENDING_PLAYER,
+      };
+      mockTeamMemberModel.findOne = jest.fn().mockResolvedValue(membershipDoc);
+
+      const result = (await service.respondToTeamInvite(
+        teamId.toString(),
+        playerId.toString(),
+        { action: PersonnelResponseAction.DECLINED },
+      )) as any;
+
+      expect(result.message).toContain('declined');
+      expect(mockTeamMemberModel.findByIdAndDelete).toHaveBeenCalledWith(
+        membershipDoc._id,
+      );
+      expect(mockNotificationProducerService.resolveNotification).toHaveBeenCalledWith({
+        type: NotificationType.TEAM_INVITE,
+        matchData: {
+          teamId: teamId.toString(),
+          userId: playerId.toString(),
+        },
+        actionStatus: 'DECLINED',
+      });
     });
   });
 

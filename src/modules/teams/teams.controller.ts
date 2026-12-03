@@ -22,7 +22,10 @@ import { TeamsService } from './teams.service';
 import { CreateTeamDto } from './dto/create-team.dto';
 import { UpdateTeamDto } from './dto/update-team.dto';
 import { AddMemberDto } from './dto/add-member.dto';
-import { RespondInvitationDto } from './dto/respond-invitation.dto';
+import {
+  RespondInvitationDto,
+  RespondTeamInviteDto,
+} from './dto/respond-invitation.dto';
 import { RespondRequestDto } from './dto/respond-request.dto';
 import { QueryTeamMembersDto } from './dto/query-team-members.dto';
 import { QueryTeamsDto } from './dto/query-teams.dto';
@@ -129,6 +132,25 @@ export class TeamsController {
     @Body() dto: RespondInvitationDto,
   ) {
     return this.teamsService.respondToInvitation(membershipId, userId, dto);
+  }
+
+  /**
+   * 5b. Accept or decline a pending team invite from team page or notification (by teamId)
+   */
+  @Patch(':teamId/invites/respond')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth('JWT-auth')
+  @ApiOperation({
+    summary:
+      'Accept (APPROVED) or decline (DECLINED) a pending team invite for this team',
+  })
+  @ApiParam({ name: 'teamId', example: '672000000000000000000001' })
+  respondToTeamInvite(
+    @Param('teamId', ObjectIdValidationPipe) teamId: string,
+    @CurrentUser('userId') userId: string,
+    @Body() dto: RespondTeamInviteDto,
+  ) {
+    return this.teamsService.respondToTeamInvite(teamId, userId, dto);
   }
 
   /**

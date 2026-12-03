@@ -8,6 +8,8 @@ import {
 import { Match, MatchSchema } from '../../schemas/match.schema';
 import { Inning, InningSchema } from '../../schemas/inning.schema';
 import { Team, TeamSchema } from '../../schemas/team.schema';
+import { TeamMember, TeamMemberSchema } from '../../schemas/team-member.schema';
+import { IdentityClientModule } from '../identity-client/identity-client.module';
 import { MediaModule } from '../media/media.module';
 import { TournamentsController } from './tournaments.controller';
 import { TournamentsService } from './tournaments.service';
@@ -20,7 +22,9 @@ import { TournamentsService } from './tournaments.service';
       { name: Match.name, schema: MatchSchema },
       { name: Inning.name, schema: InningSchema },
       { name: Team.name, schema: TeamSchema },
+      { name: TeamMember.name, schema: TeamMemberSchema },
     ]),
+    IdentityClientModule,
     MediaModule,
   ],
   controllers: [TournamentsController],

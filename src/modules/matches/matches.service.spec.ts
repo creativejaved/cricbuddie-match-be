@@ -1,13 +1,22 @@
 import { jest } from '@jest/globals';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getModelToken } from '@nestjs/mongoose';
-import { Types } from 'mongoose';
-import { BadRequestException, ForbiddenException } from '@nestjs/common';
+import { Types, model, models } from 'mongoose';
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  UnauthorizedException,
+} from '@nestjs/common';
+import { MatchesController } from './matches.controller';
 import { MatchesService } from './matches.service';
 import {
   Match,
+  MatchSchema,
   MatchStatus,
   MatchType,
+  OfficialInviteStatus,
+  OfficialRole,
   PitchType,
   TossDecision,
 } from '../../schemas/match.schema';
@@ -15,6 +24,9 @@ import { Inning } from '../../schemas/inning.schema';
 import { Ball } from '../../schemas/ball.schema';
 import { Team } from '../../schemas/team.schema';
 import { MembershipStatus, TeamMember } from '../../schemas/team-member.schema';
+import { PersonnelResponseAction } from '../tournaments/dto/manage-personnel.dto';
+import { IdentityClientService } from '../identity-client/identity-client.service';
+import { TournamentsService } from '../tournaments/tournaments.service';
 import { NotificationProducerService } from '../notifications-producer/notifications-producer.service';
 import { NotificationType } from '../notifications-producer/notifications-producer.constants';
 
@@ -24,6 +36,17 @@ describe('MatchesService', () => {
   const mockNotificationProducerService = {
     emit: jest.fn<any>().mockResolvedValue(undefined),
     emitMany: jest.fn<any>().mockResolvedValue(undefined),
+    resolveNotification: jest.fn<any>().mockResolvedValue(undefined),
+  };
+
+  const mockTournamentsService = {
+    isApprovedTournamentScorer: jest.fn<any>().mockResolvedValue(false),
+    recalculateStandingsForTournament: jest.fn<any>().mockResolvedValue(undefined),
+  };
+
+  const mockIdentityClientService = {
+    getUserSnapshot: jest.fn<any>(),
+    resolveExpertDirectAssignment: jest.fn<any>(),
   };
 
   const mockMatchModel: any = jest.fn();
@@ -127,6 +150,72 @@ describe('MatchesService', () => {
 
     mockMatchModel.findOne = jest.fn();
     mockMatchModel.findById = jest.fn();
+    mockMatchModel.findByIdAndUpdate = jest
+      .fn()
+      .mockImplementation(async (_id: any, updateOps: any) => {
+        const setPath = (obj: any, path: string, val: any) => {
+          const parts = path.split('.');
+          let curr = obj;
+          for (let i = 0; i < parts.length - 1; i++) {
+            if (!curr[parts[i]]) curr[parts[i]] = {};
+            curr = curr[parts[i]];
+          }
+          curr[parts[parts.length - 1]] = val;
+        };
+        const getPath = (obj: any, path: string) => {
+          const parts = path.split('.');
+          let curr = obj;
+          for (const p of parts) {
+            if (!curr) return undefined;
+            curr = curr[p];
+          }
+          return curr;
+        };
+
+        if (updateOps?.$set) {
+          for (const [k, v] of Object.entries(updateOps.$set)) {
+            setPath(mockMatchDoc, k, v);
+          }
+        }
+        if (updateOps?.$push) {
+          for (const [k, v] of Object.entries(updateOps.$push)) {
+            const existing = getPath(mockMatchDoc, k);
+            const arr = Array.isArray(existing) ? existing : [];
+            arr.push(v);
+            setPath(mockMatchDoc, k, arr);
+          }
+        }
+        if (updateOps?.$addToSet) {
+          for (const [k, v] of Object.entries(updateOps.$addToSet)) {
+            const existing = getPath(mockMatchDoc, k);
+            const arr = Array.isArray(existing) ? existing : [];
+            if (!arr.some((item: any) => item?.toString() === v?.toString())) {
+              arr.push(v);
+            }
+            setPath(mockMatchDoc, k, arr);
+          }
+        }
+        if (updateOps?.$pull) {
+          for (const [k, cond] of Object.entries(updateOps.$pull as Record<string, any>)) {
+            const existing = getPath(mockMatchDoc, k);
+            if (Array.isArray(existing)) {
+              const filtered = existing.filter((item: any) => {
+                if (cond?.userId?.$in) {
+                  const matchesUser = cond.userId.$in.some(
+                    (id: any) => id?.toString() === item.userId?.toString(),
+                  );
+                  const matchesRole = !cond.role || item.role === cond.role;
+                  const matchesStatus = !cond.status || item.status === cond.status;
+                  return !(matchesUser && matchesRole && matchesStatus);
+                }
+                return true;
+              });
+              setPath(mockMatchDoc, k, filtered);
+            }
+          }
+        }
+        return mockMatchDoc;
+      });
     mockMatchModel.find = jest.fn();
     mockMatchModel.countDocuments = jest.fn().mockResolvedValue(0);
 
@@ -149,6 +238,16 @@ describe('MatchesService', () => {
     });
     mockNotificationProducerService.emit.mockClear();
     mockNotificationProducerService.emitMany.mockClear();
+    mockNotificationProducerService.resolveNotification.mockClear();
+    mockTournamentsService.isApprovedTournamentScorer.mockReset();
+    mockTournamentsService.isApprovedTournamentScorer.mockResolvedValue(false);
+    mockIdentityClientService.getUserSnapshot.mockReset();
+    mockIdentityClientService.resolveExpertDirectAssignment
+      .mockReset()
+      .mockImplementation(
+        async (_u: string, _r: string, _e?: string, fallback?: boolean) =>
+          fallback ?? true,
+      );
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -164,6 +263,14 @@ describe('MatchesService', () => {
         {
           provide: NotificationProducerService,
           useValue: mockNotificationProducerService,
+        },
+        {
+          provide: TournamentsService,
+          useValue: mockTournamentsService,
+        },
+        {
+          provide: IdentityClientService,
+          useValue: mockIdentityClientService,
         },
       ],
     }).compile();
@@ -546,7 +653,7 @@ describe('MatchesService', () => {
       expect(result.officials.commentatorIds[0].toString()).toBe(
         newCommentatorId.toString(),
       );
-      expect(mockMatchDoc.save).toHaveBeenCalled();
+      expect(mockMatchModel.findByIdAndUpdate).toHaveBeenCalled();
     });
 
     it('should throw ForbiddenException if user is not match official or creator', async () => {
@@ -589,7 +696,7 @@ describe('MatchesService', () => {
           (id: any) => id.toString() === newScorerId.toString(),
         ),
       ).toBe(true);
-      expect(mockMatchDoc.save).toHaveBeenCalled();
+      expect(mockMatchModel.findByIdAndUpdate).toHaveBeenCalled();
     });
 
     it('should throw ForbiddenException if requester is not authorized', async () => {
@@ -797,6 +904,423 @@ describe('MatchesService', () => {
         type: 'Point',
         coordinates: [77.24, 28.63],
       });
+    });
+  });
+
+  describe('profile-aware match official invites & tournament scorer authority', () => {
+    const invitedUserId = new Types.ObjectId('672000000000000000000777');
+
+    it('should directly activate match scorer when allowDirectAssignment defaults to true', async () => {
+      mockMatchModel.findById = jest.fn().mockResolvedValue(mockMatchDoc);
+      mockIdentityClientService.getUserSnapshot.mockResolvedValue({
+        userId: invitedUserId.toString(),
+        fullName: 'Quick Scorer',
+        username: 'quick_scorer',
+        playerRole: null,
+        jerseyNumber: null,
+        avatarUrl: null,
+        allowDirectTeamAdd: false,
+      });
+
+      const result: any = await service.inviteOfficial(
+        matchId.toString(),
+        creatorId.toString(),
+        { userId: invitedUserId.toString(), role: OfficialRole.SCORER, expertId: 'exp_s1' },
+      );
+
+      expect(result.officialInvites).toHaveLength(1);
+      expect(result.officialInvites[0].status).toBe(OfficialInviteStatus.ACTIVE);
+      expect(result.scorers).toHaveLength(1);
+      expect(result.scorers[0].status).toBe(OfficialInviteStatus.ACTIVE);
+      expect(result.scorers[0].expertId).toBe('exp_s1');
+      expect(
+        result.officials.scorerIds.some(
+          (id: any) => id.toString() === invitedUserId.toString(),
+        ),
+      ).toBe(true);
+      expect(mockNotificationProducerService.emit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          userId: invitedUserId.toString(),
+          type: NotificationType.ADDED_TO_MATCH,
+          data: {
+            matchId: matchId.toString(),
+            userId: invitedUserId.toString(),
+            expertId: 'exp_s1',
+            role: OfficialRole.SCORER,
+          },
+        }),
+        creatorId.toString(),
+      );
+    });
+
+    it('should save PENDING when authoritative resolveExpertDirectAssignment returns false even if DTO fallback is true', async () => {
+      mockMatchModel.findById = jest.fn().mockResolvedValue(mockMatchDoc);
+      mockIdentityClientService.getUserSnapshot.mockResolvedValue({
+        userId: invitedUserId.toString(),
+        fullName: 'Restricted Umpire',
+        username: 'restricted_umpire',
+        playerRole: null,
+        jerseyNumber: null,
+        avatarUrl: null,
+        allowDirectTeamAdd: true,
+        allowDirectAssignment: true,
+      });
+      mockIdentityClientService.resolveExpertDirectAssignment.mockResolvedValue(false);
+
+      const invited: any = await service.inviteOfficial(
+        matchId.toString(),
+        creatorId.toString(),
+        {
+          userId: invitedUserId.toString(),
+          role: OfficialRole.UMPIRE,
+          expertId: 'exp_u1',
+          allowDirectAssignment: true,
+        },
+      );
+
+      expect(mockIdentityClientService.resolveExpertDirectAssignment).toHaveBeenCalledWith(
+        invitedUserId.toString(),
+        OfficialRole.UMPIRE,
+        'exp_u1',
+        true,
+      );
+      expect(invited.officialInvites[0].status).toBe(OfficialInviteStatus.PENDING);
+      expect(mockNotificationProducerService.emit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          userId: invitedUserId.toString(),
+          type: NotificationType.MATCH_EXPERT_INVITE,
+          actionStatus: 'PENDING',
+          data: {
+            matchId: matchId.toString(),
+            userId: invitedUserId.toString(),
+            expertId: 'exp_u1',
+            role: OfficialRole.UMPIRE,
+          },
+        }),
+        creatorId.toString(),
+      );
+    });
+
+    it('should send PENDING MATCH_EXPERT_INVITE when allowDirectAssignment is false and activate on APPROVED', async () => {
+      mockMatchModel.findById = jest.fn().mockResolvedValue(mockMatchDoc);
+      mockIdentityClientService.getUserSnapshot.mockResolvedValue({
+        userId: invitedUserId.toString(),
+        fullName: 'Pro Umpire',
+        username: 'pro_umpire',
+        playerRole: null,
+        jerseyNumber: null,
+        avatarUrl: null,
+        allowDirectTeamAdd: true,
+        allowDirectAssignment: false,
+      });
+
+      const invited = await service.inviteOfficial(
+        matchId.toString(),
+        creatorId.toString(),
+        { userId: invitedUserId.toString(), role: OfficialRole.UMPIRE },
+      );
+
+      expect(invited.officialInvites[0].status).toBe(OfficialInviteStatus.PENDING);
+      expect(invited.officials.umpireIds).toHaveLength(0);
+      expect(mockNotificationProducerService.emit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          userId: invitedUserId.toString(),
+          type: NotificationType.MATCH_EXPERT_INVITE,
+          actionStatus: 'PENDING',
+        }),
+        creatorId.toString(),
+      );
+
+      const approved = await service.respondToOfficialInvite(
+        matchId.toString(),
+        invitedUserId.toString(),
+        { action: PersonnelResponseAction.APPROVED, role: OfficialRole.UMPIRE },
+      );
+
+      expect(approved.officialInvites[0].status).toBe(OfficialInviteStatus.ACTIVE);
+      expect(
+        approved.officials.umpireIds.some(
+          (id: any) => id.toString() === invitedUserId.toString(),
+        ),
+      ).toBe(true);
+      expect(mockNotificationProducerService.resolveNotification).toHaveBeenCalledWith({
+        type: NotificationType.MATCH_EXPERT_INVITE,
+        matchData: {
+          matchId: matchId.toString(),
+          userId: invitedUserId.toString(),
+        },
+        actionStatus: PersonnelResponseAction.APPROVED,
+      });
+    });
+
+    it('should return scorers and officialInvites arrays from getMatchById', async () => {
+      mockMatchModel.findById = jest.fn().mockReturnValue({
+        lean: jest.fn().mockResolvedValue({
+          ...mockMatchDoc,
+          scorers: [
+            {
+              userId: invitedUserId,
+              fullName: 'Quick Scorer',
+              role: OfficialRole.SCORER,
+              status: OfficialInviteStatus.PENDING,
+            },
+          ],
+          officialInvites: [],
+        }),
+      });
+      mockInningModel.find = jest.fn().mockReturnValue({
+        sort: jest.fn().mockReturnValue({
+          lean: jest.fn().mockResolvedValue([]),
+        }),
+      });
+      mockBallModel.find = jest.fn().mockReturnValue({
+        sort: jest.fn().mockReturnValue({
+          limit: jest.fn().mockReturnValue({
+            lean: jest.fn().mockResolvedValue([]),
+          }),
+        }),
+      });
+
+      const result: any = await service.getMatchById(matchId.toString());
+      expect(result.scorers).toHaveLength(1);
+      expect(result.scorers[0].status).toBe(OfficialInviteStatus.PENDING);
+      expect(result.officialInvites).toEqual([]);
+    });
+
+    it('should authorize approved tournament scorer via hasMatchScorerAuthority', async () => {
+      const tournamentMatch = {
+        ...mockMatchDoc,
+        tournamentId: new Types.ObjectId('672000000000000000000100'),
+      };
+      mockTournamentsService.isApprovedTournamentScorer.mockResolvedValue(true);
+
+      const allowed = await service.hasMatchScorerAuthority(
+        tournamentMatch,
+        invitedUserId.toString(),
+      );
+
+      expect(allowed).toBe(true);
+      expect(mockTournamentsService.isApprovedTournamentScorer).toHaveBeenCalledWith(
+        tournamentMatch.tournamentId,
+        invitedUserId.toString(),
+      );
+    });
+
+    it('should authorize both ACTIVE and legacy APPROVED scorers in match.scorers / officialInvites', () => {
+      const legacyScorerId = new Types.ObjectId('672000000000000000000888');
+      const matchWithScorers: any = {
+        ...mockMatchDoc,
+        scorers: [
+          {
+            userId: invitedUserId,
+            role: OfficialRole.SCORER,
+            status: OfficialInviteStatus.ACTIVE,
+          },
+        ],
+        officialInvites: [
+          {
+            userId: legacyScorerId,
+            role: OfficialRole.SCORER,
+            status: OfficialInviteStatus.APPROVED,
+          },
+        ],
+      };
+
+      expect(
+        service.isMatchScorerOrCreator(
+          matchWithScorers,
+          invitedUserId.toString(),
+        ),
+      ).toBe(true);
+      expect(
+        service.isMatchScorerOrCreator(
+          matchWithScorers,
+          legacyScorerId.toString(),
+        ),
+      ).toBe(true);
+    });
+  });
+
+  describe('MatchSchema validation & atomic official/scorer updates', () => {
+    it('should validate MatchSchema with matchFormat T20 and omitted venue.ground', async () => {
+      const TestMatchModel =
+        models['MatchValidationTest'] ||
+        model('MatchValidationTest', MatchSchema);
+
+      const doc = new TestMatchModel({
+        matchType: MatchType.T20,
+        matchFormat: 'T20',
+        oversPerInnings: 20,
+        venue: { city: 'Bengaluru' },
+        scheduledAt: new Date(),
+        createdBy: creatorId,
+        teamA: { teamId: teamAId, name: 'Team A', shortName: 'TA' },
+        teamB: { teamId: teamBId, name: 'Team B', shortName: 'TB' },
+      });
+
+      await expect(doc.validate()).resolves.toBeUndefined();
+      expect(doc.venue.ground).toBeNull();
+    });
+
+    it('should use findByIdAndUpdate atomically for inviteOfficial, respondToOfficialInvite (DECLINED), and removeOfficialInvite without full-doc save', async () => {
+      const targetUserId = new Types.ObjectId('672000000000000000000777');
+      mockMatchModel.findById = jest.fn().mockResolvedValue(mockMatchDoc);
+
+      await service.inviteOfficial(
+        matchId.toString(),
+        creatorId.toString(),
+        {
+          userId: targetUserId.toString(),
+          role: OfficialRole.SCORER,
+          allowDirectAssignment: false,
+        },
+      );
+
+      expect(mockMatchDoc.save).not.toHaveBeenCalled();
+      expect(mockMatchModel.findByIdAndUpdate).toHaveBeenCalledWith(
+        matchId.toString(),
+        expect.objectContaining({
+          $push: expect.objectContaining({
+            officialInvites: expect.objectContaining({
+              role: OfficialRole.SCORER,
+              status: OfficialInviteStatus.PENDING,
+            }),
+            scorers: expect.objectContaining({
+              role: OfficialRole.SCORER,
+              status: OfficialInviteStatus.PENDING,
+            }),
+          }),
+        }),
+        { new: true },
+      );
+
+      await expect(
+        service.inviteOfficial(matchId.toString(), creatorId.toString(), {
+          userId: targetUserId.toString(),
+          role: OfficialRole.SCORER,
+        }),
+      ).rejects.toThrow(ConflictException);
+
+      await service.respondToOfficialInvite(
+        matchId.toString(),
+        targetUserId.toString(),
+        { action: PersonnelResponseAction.DECLINED, role: OfficialRole.SCORER },
+      );
+
+      expect(mockMatchDoc.save).not.toHaveBeenCalled();
+      expect(mockMatchDoc.officialInvites).toHaveLength(0);
+      expect(mockMatchDoc.scorers).toHaveLength(0);
+
+      await service.inviteOfficial(
+        matchId.toString(),
+        creatorId.toString(),
+        {
+          userId: targetUserId.toString(),
+          role: OfficialRole.SCORER,
+          allowDirectAssignment: true,
+        },
+      );
+
+      expect(mockMatchDoc.officialInvites).toHaveLength(1);
+      expect(mockMatchDoc.officials.scorerIds.length).toBeGreaterThanOrEqual(1);
+
+      await service.removeOfficialInvite(
+        matchId.toString(),
+        targetUserId.toString(),
+        creatorId.toString(),
+        OfficialRole.SCORER,
+      );
+
+      expect(mockMatchDoc.save).not.toHaveBeenCalled();
+      expect(mockMatchDoc.officialInvites).toHaveLength(0);
+      expect(mockMatchDoc.scorers).toHaveLength(0);
+    });
+
+    it('should unwrap Mongoose subdocuments and ignore entries missing userId in respondToOfficialInvite', async () => {
+      const targetUserId = new Types.ObjectId('672000000000000000000778');
+      const protoInvite = Object.create(
+        {
+          toObject() {
+            return {
+              userId: targetUserId,
+              expertId: 'exp_subdoc',
+              fullName: 'Subdoc Scorer',
+              role: OfficialRole.SCORER,
+              status: OfficialInviteStatus.PENDING,
+            };
+          },
+        },
+        {
+          _doc: {
+            value: { userId: targetUserId, role: OfficialRole.SCORER },
+            enumerable: true,
+          },
+        },
+      );
+
+      mockMatchDoc.officialInvites = [{ role: OfficialRole.UMPIRE } as any, protoInvite];
+      mockMatchDoc.scorers = [{ fullName: 'Legacy Missing ID' } as any, protoInvite];
+      mockMatchModel.findById = jest.fn().mockResolvedValue(mockMatchDoc);
+
+      const approved = await service.respondToOfficialInvite(
+        matchId.toString(),
+        targetUserId.toString(),
+        { action: PersonnelResponseAction.APPROVED, role: OfficialRole.SCORER },
+      );
+
+      expect(approved.officialInvites[1].status).toBe(
+        OfficialInviteStatus.ACTIVE,
+      );
+      expect(approved.officialInvites[1].userId.toString()).toBe(
+        targetUserId.toString(),
+      );
+      expect(
+        mockNotificationProducerService.resolveNotification,
+      ).toHaveBeenCalledWith({
+        type: NotificationType.MATCH_EXPERT_INVITE,
+        matchData: {
+          matchId: matchId.toString(),
+          userId: targetUserId.toString(),
+        },
+        actionStatus: PersonnelResponseAction.APPROVED,
+      });
+    });
+
+    it('should safely resolve req.user userId/sub/_id in MatchesController.respondToExpertInvite and throw UnauthorizedException if missing', () => {
+      const mockService = {
+        respondToOfficialInvite: jest.fn().mockReturnValue('ok'),
+      } as unknown as MatchesService;
+      const controller = new MatchesController(mockService);
+      const dto = {
+        action: PersonnelResponseAction.APPROVED,
+        role: OfficialRole.SCORER,
+      };
+
+      controller.respondToExpertInvite(
+        matchId.toString(),
+        { user: { sub: 'user-from-sub' } },
+        dto,
+      );
+      expect(mockService.respondToOfficialInvite).toHaveBeenCalledWith(
+        matchId.toString(),
+        'user-from-sub',
+        dto,
+      );
+
+      controller.respondToExpertInvite(
+        matchId.toString(),
+        { user: { _id: new Types.ObjectId('672000000000000000000779') } },
+        dto,
+      );
+      expect(mockService.respondToOfficialInvite).toHaveBeenCalledWith(
+        matchId.toString(),
+        '672000000000000000000779',
+        dto,
+      );
+
+      expect(() =>
+        controller.respondToExpertInvite(matchId.toString(), { user: {} }, dto),
+      ).toThrow(UnauthorizedException);
     });
   });
 });

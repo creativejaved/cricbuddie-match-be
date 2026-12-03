@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   forwardRef,
   Inject,
@@ -7,14 +8,18 @@ import {
   Logger,
   NotFoundException,
   Optional,
+  UnauthorizedException,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import {
+  AUTHORIZED_INVITE_STATUSES,
   Match,
   MatchDocument,
   MatchStatus,
   MatchType,
+  OfficialInviteStatus,
+  OfficialRole,
   PitchType,
   TossDecision,
 } from '../../schemas/match.schema';
@@ -35,6 +40,12 @@ import { UpdateMatchOfficialsDto } from './dto/update-match-officials.dto';
 import { AssignScorerDto } from './dto/assign-scorer.dto';
 import { StartMatchDto } from './dto/start-match.dto';
 import { StartNextInningsDto } from './dto/start-next-innings.dto';
+import {
+  InviteMatchOfficialDto,
+  RespondMatchOfficialInviteDto,
+} from './dto/invite-match-official.dto';
+import { PersonnelResponseAction } from '../tournaments/dto/manage-personnel.dto';
+import { IdentityClientService } from '../identity-client/identity-client.service';
 import { TournamentsService } from '../tournaments/tournaments.service';
 import { NotificationProducerService } from '../notifications-producer/notifications-producer.service';
 import { NotificationType } from '../notifications-producer/notifications-producer.constants';
@@ -58,6 +69,8 @@ export class MatchesService {
     @Inject(forwardRef(() => TournamentsService))
     @Optional()
     private readonly tournamentsService?: TournamentsService,
+    @Optional()
+    private readonly identityClientService?: IdentityClientService,
   ) {}
 
   /**
@@ -70,7 +83,49 @@ export class MatchesService {
       match.officials?.scorerId?.toString() === userId;
     const isActiveScorer =
       match.officials?.activeScorerId?.toString() === userId;
-    return isCreator || isScorer || isActiveScorer;
+    const isAuthorizedScorerEntry =
+      Array.isArray((match as any).scorers) &&
+      (match as any).scorers.some(
+        (s: any) =>
+          s.userId?.toString() === userId &&
+          AUTHORIZED_INVITE_STATUSES.includes(s.status),
+      );
+    const isAuthorizedOfficialScorer =
+      Array.isArray((match as any).officialInvites) &&
+      (match as any).officialInvites.some(
+        (o: any) =>
+          o.userId?.toString() === userId &&
+          o.role === OfficialRole.SCORER &&
+          AUTHORIZED_INVITE_STATUSES.includes(o.status),
+      );
+    return (
+      isCreator ||
+      isScorer ||
+      isActiveScorer ||
+      isAuthorizedScorerEntry ||
+      isAuthorizedOfficialScorer
+    );
+  }
+
+  /**
+   * Check match-level authority plus approved tournament-level scorers for tournament matches
+   */
+  public async hasMatchScorerAuthority(
+    match: MatchDocument,
+    userId: string,
+  ): Promise<boolean> {
+    if (this.isMatchScorerOrCreator(match, userId)) {
+      return true;
+    }
+
+    if (match.tournamentId && this.tournamentsService) {
+      return this.tournamentsService.isApprovedTournamentScorer(
+        match.tournamentId,
+        userId,
+      );
+    }
+
+    return false;
   }
 
   /**
@@ -188,7 +243,7 @@ export class MatchesService {
     const ballsPerOver =
       dto.ballsPerOver ?? (matchType === MatchType.THE_HUNDRED ? 5 : 6);
     const pitchType = dto.pitchType || PitchType.TURF;
-    const venueGround = dto.venue.ground || (dto.venue as any).groundName;
+    const venueGround = dto.venue.ground || (dto.venue as any).groundName || null;
 
     const venueCityId = dto.venue.cityId?.trim() || dto.cityId?.trim() || null;
     const venueState = dto.venue.state?.trim() || dto.state?.trim() || null;
@@ -441,6 +496,12 @@ export class MatchesService {
     recentBalls.reverse();
 
     return Object.assign({}, match, {
+      scorers: Array.isArray((match as any).scorers)
+        ? (match as any).scorers
+        : [],
+      officialInvites: Array.isArray((match as any).officialInvites)
+        ? (match as any).officialInvites
+        : [],
       innings,
       recentBalls,
     });
@@ -471,8 +532,8 @@ export class MatchesService {
     const targetTeamId =
       dto.teamSlot === 'teamA' ? match.teamA.teamId : match.teamB.teamId;
 
-    // Check permissions: creator, scorer, or team owner/admin
-    const isScorerOrCreator = this.isMatchScorerOrCreator(match, userId);
+    // Check permissions: creator, scorer, tournament approved scorer, or team owner/admin
+    const isScorerOrCreator = await this.hasMatchScorerAuthority(match, userId);
     let isTeamAdmin = false;
     const teamDoc = await this.teamModel.findById(targetTeamId).lean();
     if (teamDoc) {
@@ -749,7 +810,10 @@ export class MatchesService {
       throw new NotFoundException('Match not found');
     }
 
-    const isScorerOrCreator = this.isMatchScorerOrCreator(match, requesterId);
+    const isScorerOrCreator = await this.hasMatchScorerAuthority(
+      match,
+      requesterId,
+    );
     let isTeamAdmin = false;
 
     if (!isScorerOrCreator) {
@@ -797,9 +861,12 @@ export class MatchesService {
       }
     }
 
-    match.markModified('officials');
-    await match.save();
-    return match;
+    const updatedMatch = await this.matchModel.findByIdAndUpdate(
+      matchId,
+      { $set: { officials: match.officials } },
+      { new: true },
+    );
+    return updatedMatch || match;
   }
 
   /**
@@ -815,7 +882,7 @@ export class MatchesService {
       throw new NotFoundException('Match not found');
     }
 
-    if (!this.isMatchScorerOrCreator(match, userId)) {
+    if (!(await this.hasMatchScorerAuthority(match, userId))) {
       throw new ForbiddenException(
         'Only match officials or creator can start the match',
       );
@@ -940,7 +1007,7 @@ export class MatchesService {
       throw new NotFoundException('Match not found');
     }
 
-    if (!this.isMatchScorerOrCreator(match, userId)) {
+    if (!(await this.hasMatchScorerAuthority(match, userId))) {
       throw new ForbiddenException(
         'Only match officials or creator can record the toss',
       );
@@ -1058,7 +1125,7 @@ export class MatchesService {
       throw new NotFoundException('Match not found');
     }
 
-    if (!this.isMatchScorerOrCreator(match, userId)) {
+    if (!(await this.hasMatchScorerAuthority(match, userId))) {
       throw new ForbiddenException(
         'Only match officials or creator can transition innings',
       );
@@ -1139,7 +1206,7 @@ export class MatchesService {
       throw new NotFoundException('Match not found');
     }
 
-    if (!this.isMatchScorerOrCreator(match, userId)) {
+    if (!(await this.hasMatchScorerAuthority(match, userId))) {
       throw new ForbiddenException(
         'Only match officials or creator can complete the match',
       );
@@ -1234,7 +1301,7 @@ export class MatchesService {
       throw new NotFoundException('Match not found');
     }
 
-    if (!this.isMatchScorerOrCreator(match, userId)) {
+    if (!(await this.hasMatchScorerAuthority(match, userId))) {
       throw new ForbiddenException(
         'Only match officials or creator can update officials',
       );
@@ -1302,10 +1369,13 @@ export class MatchesService {
         .map((id) => new Types.ObjectId(id));
     }
 
-    match.markModified('officials');
-    await match.save();
+    const updatedMatch = await this.matchModel.findByIdAndUpdate(
+      matchId,
+      { $set: { officials: match.officials } },
+      { new: true },
+    );
 
-    return match;
+    return updatedMatch || match;
   }
 
   /**
@@ -1432,5 +1502,473 @@ export class MatchesService {
       loss,
       wickets,
     };
+  }
+
+  /**
+   * Remove an official userId from match.officials role fields
+   */
+  private removeOfficialFromMatch(
+    match: MatchDocument,
+    targetUserId: string,
+    role?: OfficialRole,
+  ) {
+    if (!match.officials) return;
+
+    const removeAll = !role;
+    if (removeAll || role === OfficialRole.SCORER) {
+      match.officials.scorerIds = (match.officials.scorerIds || []).filter(
+        (id) => id.toString() !== targetUserId,
+      );
+      if (match.officials.scorerId?.toString() === targetUserId) {
+        match.officials.scorerId = match.officials.scorerIds[0] || null;
+      }
+      if (match.officials.activeScorerId?.toString() === targetUserId) {
+        match.officials.activeScorerId = match.officials.scorerIds[0] || null;
+      }
+    }
+    if (removeAll || role === OfficialRole.UMPIRE) {
+      match.officials.umpireIds = (match.officials.umpireIds || []).filter(
+        (id) => id.toString() !== targetUserId,
+      );
+    }
+    if (
+      (removeAll || role === OfficialRole.REFEREE) &&
+      match.officials.matchRefereeId?.toString() === targetUserId
+    ) {
+      match.officials.matchRefereeId = null;
+    }
+    if (removeAll || role === OfficialRole.STREAMER) {
+      match.officials.liveStreamerIds = (
+        match.officials.liveStreamerIds || []
+      ).filter((id) => id.toString() !== targetUserId);
+      if (match.officials.streamerId?.toString() === targetUserId) {
+        match.officials.streamerId = match.officials.liveStreamerIds[0] || null;
+      }
+    }
+    if (removeAll || role === OfficialRole.COMMENTATOR) {
+      match.officials.commentatorIds = (
+        match.officials.commentatorIds || []
+      ).filter((id) => id.toString() !== targetUserId);
+    }
+
+    match.markModified('officials');
+  }
+
+  /**
+   * Build atomic Mongo update operators ($addToSet / $set) to wire an approved official into match.officials
+   */
+  private buildOfficialActivationUpdate(
+    match: MatchDocument,
+    userObjectId: Types.ObjectId,
+    role: OfficialRole,
+  ): { $set?: Record<string, any>; $addToSet?: Record<string, any> } {
+    if (!match.officials) {
+      const officials = {
+        scorerIds: [] as Types.ObjectId[],
+        scorerId: null as Types.ObjectId | null,
+        activeScorerId: null as Types.ObjectId | null,
+        umpireIds: [] as Types.ObjectId[],
+        matchRefereeId: null as Types.ObjectId | null,
+        liveStreamerIds: [] as Types.ObjectId[],
+        streamerId: null as Types.ObjectId | null,
+        commentatorIds: [] as Types.ObjectId[],
+      };
+      if (role === OfficialRole.SCORER) {
+        officials.scorerIds = [userObjectId];
+        officials.scorerId = userObjectId;
+        officials.activeScorerId = userObjectId;
+      } else if (role === OfficialRole.UMPIRE) {
+        officials.umpireIds = [userObjectId];
+      } else if (role === OfficialRole.REFEREE) {
+        officials.matchRefereeId = userObjectId;
+      } else if (role === OfficialRole.STREAMER) {
+        officials.liveStreamerIds = [userObjectId];
+        officials.streamerId = userObjectId;
+      } else if (role === OfficialRole.COMMENTATOR) {
+        officials.commentatorIds = [userObjectId];
+      }
+      return { $set: { officials } };
+    }
+
+    const $set: Record<string, any> = {};
+    const $addToSet: Record<string, any> = {};
+
+    if (role === OfficialRole.SCORER) {
+      $addToSet['officials.scorerIds'] = userObjectId;
+      if (!match.officials.scorerId) {
+        $set['officials.scorerId'] = userObjectId;
+      }
+      if (!match.officials.activeScorerId) {
+        $set['officials.activeScorerId'] = userObjectId;
+      }
+    } else if (role === OfficialRole.UMPIRE) {
+      $addToSet['officials.umpireIds'] = userObjectId;
+    } else if (role === OfficialRole.REFEREE) {
+      $set['officials.matchRefereeId'] = userObjectId;
+    } else if (role === OfficialRole.STREAMER) {
+      $addToSet['officials.liveStreamerIds'] = userObjectId;
+      if (!match.officials.streamerId) {
+        $set['officials.streamerId'] = userObjectId;
+      }
+    } else if (role === OfficialRole.COMMENTATOR) {
+      $addToSet['officials.commentatorIds'] = userObjectId;
+    }
+
+    const ops: { $set?: Record<string, any>; $addToSet?: Record<string, any> } = {};
+    if (Object.keys($set).length > 0) ops.$set = $set;
+    if (Object.keys($addToSet).length > 0) ops.$addToSet = $addToSet;
+    return ops;
+  }
+
+  private toPlainSubdoc<T = Record<string, any>>(item: any): T {
+    if (!item || typeof item !== 'object') {
+      return {} as T;
+    }
+    if (typeof item.toObject === 'function') {
+      return item.toObject();
+    }
+    return { ...item };
+  }
+
+  private extractEntryUserId(entry: any): string {
+    return String(entry?.userId?._id ?? entry?.userId ?? entry?.id ?? '');
+  }
+
+  private extractEntryExpertId(entry: any): string {
+    return String(entry?.expertId ?? '');
+  }
+
+  /**
+   * 10. Invite or directly add an individual match official/scorer (respects allowDirectAssignment)
+   */
+  async inviteOfficial(
+    matchId: string,
+    requesterId: string,
+    dto: InviteMatchOfficialDto,
+  ) {
+    if (
+      !Types.ObjectId.isValid(matchId) ||
+      !Types.ObjectId.isValid(dto.userId)
+    ) {
+      throw new BadRequestException('Invalid ID format');
+    }
+
+    const match = await this.matchModel.findById(matchId);
+    if (!match) {
+      throw new NotFoundException('Match not found');
+    }
+
+    if (!(await this.hasMatchScorerAuthority(match, requesterId))) {
+      throw new ForbiddenException(
+        'Only match officials or creator can invite officials',
+      );
+    }
+
+    const targetUserId = String(dto.userId);
+    const invites = (Array.isArray(match.officialInvites) ? match.officialInvites : [])
+      .filter(Boolean)
+      .map((item) => this.toPlainSubdoc(item));
+    const scorers = (Array.isArray((match as any).scorers) ? (match as any).scorers : [])
+      .filter(Boolean)
+      .map((item: any) => this.toPlainSubdoc(item));
+    const existing =
+      invites.find(
+        (item) =>
+          this.extractEntryUserId(item) === targetUserId &&
+          item.role === dto.role,
+      ) ||
+      (dto.role === OfficialRole.SCORER
+        ? scorers.find(
+            (item: any) => this.extractEntryUserId(item) === targetUserId,
+          )
+        : undefined);
+
+    if (existing) {
+      if (AUTHORIZED_INVITE_STATUSES.includes(existing.status)) {
+        throw new ConflictException(
+          'User is already an active official for this role',
+        );
+      }
+      throw new ConflictException(
+        'An invitation is already pending for this official role',
+      );
+    }
+
+    const snapshot = this.identityClientService
+      ? await this.identityClientService.getUserSnapshot(dto.userId)
+      : null;
+
+    const resolvedExpertId = dto.expertId ?? snapshot?.expertId ?? null;
+    const canDirectAdd = this.identityClientService
+      ? await this.identityClientService.resolveExpertDirectAssignment(
+          dto.userId,
+          dto.role,
+          resolvedExpertId,
+          dto.allowDirectAssignment ?? snapshot?.allowDirectAssignment,
+        )
+      : (dto.allowDirectAssignment ?? true);
+    const isDirectAdd = canDirectAdd === true;
+    const status = isDirectAdd
+      ? OfficialInviteStatus.ACTIVE
+      : OfficialInviteStatus.PENDING;
+
+    const userObjectId = new Types.ObjectId(dto.userId);
+    const entry = {
+      userId: userObjectId,
+      expertId: resolvedExpertId,
+      fullName: (dto.fullName || snapshot?.fullName || 'User').trim(),
+      username:
+        dto.username !== undefined ? dto.username : snapshot?.username ?? null,
+      phone: dto.phone ?? null,
+      avatarUrl:
+        dto.avatarUrl !== undefined
+          ? dto.avatarUrl
+          : snapshot?.avatarUrl ?? null,
+      role: dto.role,
+      status,
+      addedAt: new Date(),
+    };
+
+    const updateOps: Record<string, any> = {
+      $push: {
+        officialInvites: entry,
+        ...(dto.role === OfficialRole.SCORER ? { scorers: entry } : {}),
+      },
+    };
+
+    if (isDirectAdd) {
+      const activationOps = this.buildOfficialActivationUpdate(
+        match,
+        userObjectId,
+        dto.role,
+      );
+      if (activationOps.$set) updateOps.$set = activationOps.$set;
+      if (activationOps.$addToSet) updateOps.$addToSet = activationOps.$addToSet;
+    }
+
+    const updatedMatch = await this.matchModel.findByIdAndUpdate(
+      matchId,
+      updateOps,
+      { new: true },
+    );
+
+    await this.notificationProducerService.emit(
+      isDirectAdd
+        ? {
+            userId: dto.userId,
+            type: NotificationType.ADDED_TO_MATCH,
+            title: `Added as Match ${dto.role}`,
+            body: `You were added as ${dto.role.toLowerCase()} for ${match.teamA.name} vs ${match.teamB.name}`,
+            data: {
+              matchId: match._id.toString(),
+              userId: dto.userId,
+              expertId: resolvedExpertId,
+              role: dto.role,
+            },
+          }
+        : {
+            userId: dto.userId,
+            type: NotificationType.MATCH_EXPERT_INVITE,
+            title: `Match ${dto.role} Invite`,
+            body: `You have been invited as ${dto.role.toLowerCase()} for ${match.teamA.name} vs ${match.teamB.name}`,
+            actionStatus: 'PENDING',
+            data: {
+              matchId: match._id.toString(),
+              userId: dto.userId,
+              expertId: resolvedExpertId,
+              role: dto.role,
+            },
+          },
+      requesterId,
+    );
+
+    return updatedMatch || match;
+  }
+
+  /**
+   * 11. Respond (APPROVED/DECLINED) to a pending individual match official/scorer invite
+   */
+  async respondToOfficialInvite(
+    matchId: string,
+    userId: string,
+    dto: RespondMatchOfficialInviteDto,
+  ) {
+    if (!Types.ObjectId.isValid(matchId)) {
+      throw new BadRequestException('Invalid match ID format');
+    }
+    if (!userId) {
+      throw new UnauthorizedException('Authenticated user ID not found');
+    }
+
+    const match = await this.matchModel.findById(matchId);
+    if (!match) {
+      throw new NotFoundException('Match not found');
+    }
+
+    const normalizedUserId = String(userId);
+    const invites = (Array.isArray(match.officialInvites) ? match.officialInvites : [])
+      .filter(Boolean)
+      .map((item) => this.toPlainSubdoc(item));
+    const targetIdx = invites.findIndex(
+      (item) =>
+        this.extractEntryUserId(item) === normalizedUserId &&
+        item.status === OfficialInviteStatus.PENDING &&
+        (!dto.role || item.role === dto.role),
+    );
+
+    const scorers = (Array.isArray((match as any).scorers) ? (match as any).scorers : [])
+      .filter(Boolean)
+      .map((item: any) => this.toPlainSubdoc(item));
+    const scorerIdx = scorers.findIndex(
+      (item: any) =>
+        this.extractEntryUserId(item) === normalizedUserId &&
+        item.status === OfficialInviteStatus.PENDING &&
+        (!dto.role || dto.role === OfficialRole.SCORER),
+    );
+
+    if (targetIdx === -1 && scorerIdx === -1) {
+      const anyMatch =
+        invites.find(
+          (item) =>
+            this.extractEntryUserId(item) === normalizedUserId &&
+            (!dto.role || item.role === dto.role),
+        ) ||
+        scorers.find(
+          (item: any) => this.extractEntryUserId(item) === normalizedUserId,
+        );
+      if (anyMatch) {
+        throw new BadRequestException(
+          `Invite has already been processed (status: ${anyMatch.status})`,
+        );
+      }
+      throw new NotFoundException('Pending match official invitation not found');
+    }
+
+    const inviteRole =
+      targetIdx !== -1 ? invites[targetIdx].role : OfficialRole.SCORER;
+
+    const updateOps: Record<string, any> = {};
+
+    if (dto.action === PersonnelResponseAction.APPROVED) {
+      if (targetIdx !== -1) {
+        invites[targetIdx].status = OfficialInviteStatus.ACTIVE;
+      }
+      if (scorerIdx !== -1) {
+        scorers[scorerIdx].status = OfficialInviteStatus.ACTIVE;
+      }
+      const $set: Record<string, any> = {
+        officialInvites: invites,
+      };
+      if (Array.isArray((match as any).scorers) || scorerIdx !== -1) {
+        $set.scorers = scorers;
+      }
+      const userObjectId = Types.ObjectId.isValid(normalizedUserId)
+        ? new Types.ObjectId(normalizedUserId)
+        : (normalizedUserId as any);
+      const activationOps = this.buildOfficialActivationUpdate(
+        match,
+        userObjectId,
+        inviteRole,
+      );
+      if (activationOps.$set) {
+        Object.assign($set, activationOps.$set);
+      }
+      updateOps.$set = $set;
+      if (activationOps.$addToSet) {
+        updateOps.$addToSet = activationOps.$addToSet;
+      }
+    } else {
+      const userMatchers: Array<Types.ObjectId | string> = Types.ObjectId.isValid(
+        normalizedUserId,
+      )
+        ? [new Types.ObjectId(normalizedUserId), normalizedUserId]
+        : [normalizedUserId];
+      const pullOps: Record<string, any> = {
+        officialInvites: dto.role
+          ? {
+              userId: { $in: userMatchers },
+              role: dto.role,
+              status: OfficialInviteStatus.PENDING,
+            }
+          : { userId: { $in: userMatchers }, status: OfficialInviteStatus.PENDING },
+      };
+      if (!dto.role || inviteRole === OfficialRole.SCORER) {
+        pullOps.scorers = {
+          userId: { $in: userMatchers },
+          status: OfficialInviteStatus.PENDING,
+        };
+      }
+      updateOps.$pull = pullOps;
+    }
+
+    const updatedMatch = await this.matchModel.findByIdAndUpdate(
+      matchId,
+      updateOps,
+      { new: true },
+    );
+
+    await this.notificationProducerService.resolveNotification({
+      type: NotificationType.MATCH_EXPERT_INVITE,
+      matchData: {
+        matchId: String(match._id),
+        userId: normalizedUserId,
+      },
+      actionStatus: dto.action,
+    });
+
+    return updatedMatch || match;
+  }
+
+  /**
+   * 12. Remove an official invite or assignment from a match
+   */
+  async removeOfficialInvite(
+    matchId: string,
+    targetUserId: string,
+    requesterId: string,
+    role?: OfficialRole,
+  ) {
+    if (!Types.ObjectId.isValid(matchId)) {
+      throw new BadRequestException('Invalid match ID format');
+    }
+
+    const match = await this.matchModel.findById(matchId);
+    if (!match) {
+      throw new NotFoundException('Match not found');
+    }
+
+    if (!(await this.hasMatchScorerAuthority(match, requesterId))) {
+      throw new ForbiddenException(
+        'Only match officials or creator can remove officials',
+      );
+    }
+
+    this.removeOfficialFromMatch(match, targetUserId, role);
+
+    const userMatchers: Array<Types.ObjectId | string> = Types.ObjectId.isValid(
+      targetUserId,
+    )
+      ? [new Types.ObjectId(targetUserId), targetUserId]
+      : [targetUserId];
+    const pullOps: Record<string, any> = {
+      officialInvites: role
+        ? { userId: { $in: userMatchers }, role }
+        : { userId: { $in: userMatchers } },
+    };
+    if (!role || role === OfficialRole.SCORER) {
+      pullOps.scorers = { userId: { $in: userMatchers } };
+    }
+
+    const updateOps: Record<string, any> = { $pull: pullOps };
+    if (match.officials) {
+      updateOps.$set = { officials: match.officials };
+    }
+
+    const updatedMatch = await this.matchModel.findByIdAndUpdate(
+      matchId,
+      updateOps,
+      { new: true },
+    );
+    return updatedMatch || match;
   }
 }

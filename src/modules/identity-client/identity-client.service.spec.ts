@@ -146,4 +146,112 @@ describe('IdentityClientService', () => {
       });
     });
   });
+
+  describe('resolveExpertDirectAssignment', () => {
+    it('returns false from /experts/:expertId even when fallbackFlag is true', async () => {
+      const getSpy = jest.spyOn(httpService, 'get').mockReturnValue(
+        of({
+          data: { allowDirectAssignment: false },
+          status: 200,
+          statusText: 'OK',
+          headers: {},
+          config: {} as any,
+        }),
+      );
+
+      const result = await service.resolveExpertDirectAssignment(
+        'user-1',
+        'SCORER',
+        'exp-1',
+        true,
+      );
+
+      expect(result).toBe(false);
+      expect(getSpy).toHaveBeenCalledWith('/experts/exp-1');
+    });
+
+    it('falls back to /experts?userId=&role= when expertId is omitted', async () => {
+      const getSpy = jest.spyOn(httpService, 'get').mockReturnValue(
+        of({
+          data: [{ userId: 'user-2', role: 'UMPIRE', allowDirectAssignment: false }],
+          status: 200,
+          statusText: 'OK',
+          headers: {},
+          config: {} as any,
+        }),
+      );
+
+      const result = await service.resolveExpertDirectAssignment(
+        'user-2',
+        'UMPIRE',
+        null,
+        true,
+      );
+
+      expect(result).toBe(false);
+      expect(getSpy).toHaveBeenCalledWith('/experts', {
+        params: { userId: 'user-2', role: 'UMPIRE' },
+      });
+    });
+
+    it('queries /users/lookup when /experts endpoints do not yield a boolean and uses fallbackFlag otherwise', async () => {
+      const getSpy = jest
+        .spyOn(httpService, 'get')
+        .mockImplementation((url: string) => {
+          if (url === '/experts') {
+            return of({
+              data: [],
+              status: 200,
+              statusText: 'OK',
+              headers: {},
+              config: {} as any,
+            });
+          }
+          return of({
+            data: [
+              {
+                userId: 'user-3',
+                experts: [{ role: 'SCORER', allowDirectAssignment: false }],
+              },
+            ],
+            status: 200,
+            statusText: 'OK',
+            headers: {},
+            config: {} as any,
+          });
+        });
+
+      const fromLookup = await service.resolveExpertDirectAssignment(
+        'user-3',
+        'SCORER',
+        undefined,
+        true,
+      );
+      expect(fromLookup).toBe(false);
+      expect(getSpy).toHaveBeenCalledWith('/users/lookup', {
+        params: { q: 'user-3' },
+      });
+
+      getSpy.mockReturnValue(
+        of({
+          data: [],
+          status: 200,
+          statusText: 'OK',
+          headers: {},
+          config: {} as any,
+        }),
+      );
+      expect(
+        await service.resolveExpertDirectAssignment(
+          'user-4',
+          'SCORER',
+          undefined,
+          false,
+        ),
+      ).toBe(false);
+      expect(
+        await service.resolveExpertDirectAssignment('user-5', 'SCORER'),
+      ).toBe(true);
+    });
+  });
 });

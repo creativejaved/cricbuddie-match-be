@@ -111,13 +111,31 @@ export class CreateTournamentDto {
   @Type(() => GeoLocationDto)
   location?: GeoLocationDto;
 
-  @ApiProperty({
+  @ApiPropertyOptional({
     example: 'Feroz Shah Kotla Ground',
     description: 'Primary host cricket ground',
   })
+  @ValidateIf((o) => !o.groundName)
   @IsString()
   @IsNotEmpty()
-  ground: string;
+  ground?: string;
+
+  @ApiPropertyOptional({
+    example: 'ground_101',
+    description: 'Canonical ground ID',
+  })
+  @IsOptional()
+  @IsString()
+  groundId?: string;
+
+  @ApiPropertyOptional({
+    example: 'Feroz Shah Kotla Ground',
+    description: 'Display name of primary host cricket ground',
+  })
+  @IsOptional()
+  @IsString()
+  @IsNotEmpty()
+  groundName?: string;
 
   @ApiProperty({ example: 'Arun Sharma', description: 'Organizer contact name' })
   @IsString()
@@ -193,6 +211,22 @@ export class CreateTournamentDto {
   @IsEnum(PitchType)
   pitchType?: PitchType;
 
+  @ApiPropertyOptional({
+    enum: PitchType,
+    default: PitchType.TURF,
+    description: 'Alias for pitch surface type for tournament matches',
+  })
+  @IsOptional()
+  @IsEnum(PitchType)
+  pitchSurface?: PitchType;
+
+  @ApiPropertyOptional({
+    description: 'Tournament description and overview',
+  })
+  @IsOptional()
+  @IsString()
+  description?: string;
+
   @ApiProperty({
     example: '2026-12-01T00:00:00.000Z',
     description: 'Tournament start date',
@@ -211,17 +245,18 @@ export class CreateTournamentDto {
 
   @ApiPropertyOptional({
     example: 8,
-    default: 8,
     minimum: 2,
-    maximum: 64,
-    description: 'Maximum approved teams allowed in the tournament',
+    maximum: 32,
+    description:
+      'Maximum approved teams allowed in the tournament (max 32; omit or null for unlimited)',
   })
   @IsOptional()
+  @ValidateIf((_, v) => v !== null && v !== undefined)
   @IsInt()
   @Min(2)
-  @Max(64)
+  @Max(32)
   @Type(() => Number)
-  maxTeams?: number = 8;
+  maxTeams?: number | null;
 
   @ApiPropertyOptional({
     default: false,

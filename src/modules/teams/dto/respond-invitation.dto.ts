@@ -1,5 +1,6 @@
 import { ApiProperty } from '@nestjs/swagger';
 import { IsEnum, IsNotEmpty } from 'class-validator';
+import { PersonnelResponseAction } from '../../tournaments/dto/manage-personnel.dto';
 
 export enum InvitationAction {
   ACCEPT = 'ACCEPT',
@@ -15,4 +16,15 @@ export class RespondInvitationDto {
   @IsEnum(InvitationAction)
   @IsNotEmpty()
   action: InvitationAction;
+}
+
+export class RespondTeamInviteDto {
+  @ApiProperty({
+    enum: PersonnelResponseAction,
+    example: PersonnelResponseAction.APPROVED,
+    description: 'Approve (APPROVED) or decline (DECLINED) the team invite',
+  })
+  @IsEnum(PersonnelResponseAction)
+  @IsNotEmpty()
+  action: PersonnelResponseAction;
 }

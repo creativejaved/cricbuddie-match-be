@@ -1,9 +1,25 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { HydratedDocument, Schema as MongooseSchema, Types } from 'mongoose';
-import { BallType, MatchType, PitchType } from './match.schema';
+import {
+  BallType,
+  MatchType,
+  OfficialInviteStatus,
+  OfficialRole,
+  PitchType,
+} from './match.schema';
 import { GeoLocation, GeoLocationSchema } from './geo-location.schema';
 
 export type TournamentDocument = HydratedDocument<Tournament>;
+
+export {
+  OfficialRole as TournamentOfficialRole,
+  OfficialInviteStatus as TournamentRoleStatus,
+};
+
+export enum TournamentRoundFormat {
+  ROUND_ROBIN = 'ROUND_ROBIN',
+  KNOCK_OUT = 'KNOCK_OUT',
+}
 
 export enum TournamentCategory {
   OPEN = 'OPEN',
@@ -84,6 +100,147 @@ export class TournamentSponsor {
 export const TournamentSponsorSchema =
   SchemaFactory.createForClass(TournamentSponsor);
 
+@Schema()
+export class TournamentRound {
+  @Prop({ type: MongooseSchema.Types.ObjectId, default: () => new Types.ObjectId() })
+  _id: Types.ObjectId;
+
+  @Prop({ required: true, trim: true, type: String })
+  name: string;
+
+  @Prop({
+    required: true,
+    type: String,
+    enum: Object.values(TournamentRoundFormat),
+  })
+  format: TournamentRoundFormat;
+
+  @Prop({ required: true, type: Number, min: 1 })
+  order: number;
+
+  @Prop({ type: Date, default: () => new Date() })
+  createdAt: Date;
+}
+
+export const TournamentRoundSchema =
+  SchemaFactory.createForClass(TournamentRound);
+
+@Schema()
+export class TournamentGroup {
+  @Prop({ type: MongooseSchema.Types.ObjectId, default: () => new Types.ObjectId() })
+  _id: Types.ObjectId;
+
+  @Prop({ required: true, trim: true, type: String })
+  roundId: string;
+
+  @Prop({ required: true, trim: true, type: String })
+  name: string;
+
+  @Prop({ type: [String], default: [] })
+  teamIds: string[];
+
+  @Prop({ type: Date, default: () => new Date() })
+  createdAt: Date;
+}
+
+export const TournamentGroupSchema =
+  SchemaFactory.createForClass(TournamentGroup);
+
+@Schema({ _id: false })
+export class TournamentScorer {
+  @Prop({ type: MongooseSchema.Types.ObjectId, required: true })
+  userId: Types.ObjectId;
+
+  @Prop({ type: String, trim: true, default: null })
+  expertId?: string | null;
+
+  @Prop({ required: true, trim: true, type: String })
+  fullName: string;
+
+  @Prop({ type: String, trim: true, default: null })
+  username?: string | null;
+
+  @Prop({ type: String, trim: true, default: null })
+  phone?: string | null;
+
+  @Prop({ type: String, default: null })
+  avatarUrl?: string | null;
+
+  @Prop({
+    required: true,
+    type: String,
+    enum: Object.values(OfficialInviteStatus),
+    default: OfficialInviteStatus.ACTIVE,
+  })
+  status: OfficialInviteStatus;
+
+  @Prop({ type: Date, default: () => new Date() })
+  addedAt: Date;
+}
+
+export const TournamentScorerSchema =
+  SchemaFactory.createForClass(TournamentScorer);
+
+@Schema({ _id: false })
+export class TournamentOfficial {
+  @Prop({ type: MongooseSchema.Types.ObjectId, required: true })
+  userId: Types.ObjectId;
+
+  @Prop({ type: String, trim: true, default: null })
+  expertId?: string | null;
+
+  @Prop({ required: true, trim: true, type: String })
+  fullName: string;
+
+  @Prop({ type: String, trim: true, default: null })
+  username?: string | null;
+
+  @Prop({ type: String, trim: true, default: null })
+  phone?: string | null;
+
+  @Prop({ type: String, default: null })
+  avatarUrl?: string | null;
+
+  @Prop({
+    required: true,
+    type: String,
+    enum: Object.values(OfficialRole),
+  })
+  role: OfficialRole;
+
+  @Prop({
+    required: true,
+    type: String,
+    enum: Object.values(OfficialInviteStatus),
+    default: OfficialInviteStatus.ACTIVE,
+  })
+  status: OfficialInviteStatus;
+
+  @Prop({ type: Date, default: () => new Date() })
+  addedAt: Date;
+}
+
+export const TournamentOfficialSchema =
+  SchemaFactory.createForClass(TournamentOfficial);
+
+@Schema({ _id: false })
+export class TournamentAward {
+  @Prop({ required: true, trim: true, type: String })
+  title: string;
+
+  @Prop({ type: String, trim: true, default: null })
+  playerId?: string | null;
+
+  @Prop({ type: String, trim: true, default: null })
+  playerName?: string | null;
+
+  @Prop({ type: String, trim: true, default: null })
+  teamName?: string | null;
+}
+
+export const TournamentAwardSchema =
+  SchemaFactory.createForClass(TournamentAward);
+
 @Schema({ timestamps: true })
 export class Tournament {
   @Prop({ required: true, trim: true, type: String })
@@ -124,6 +281,12 @@ export class Tournament {
 
   @Prop({ required: true, trim: true, type: String })
   ground: string;
+
+  @Prop({ type: String, default: null, trim: true })
+  groundId?: string | null;
+
+  @Prop({ type: String, default: null, trim: true })
+  groundName?: string | null;
 
   @Prop({
     type: MongooseSchema.Types.ObjectId,
@@ -185,14 +348,24 @@ export class Tournament {
   })
   pitchType: PitchType;
 
+  @Prop({
+    type: String,
+    enum: Object.values(PitchType),
+    default: null,
+  })
+  pitchSurface?: PitchType | null;
+
+  @Prop({ type: String, default: null, trim: true })
+  description?: string | null;
+
   @Prop({ required: true, type: Date })
   startDate: Date;
 
   @Prop({ required: true, type: Date })
   endDate: Date;
 
-  @Prop({ required: true, type: Number, min: 2, max: 64, default: 8 })
-  maxTeams: number;
+  @Prop({ required: false, type: Number, min: 2, max: 32, default: null })
+  maxTeams?: number | null;
 
   @Prop({ type: Boolean, default: false })
   needsMoreTeams: boolean;
@@ -222,14 +395,36 @@ export class Tournament {
 
   @Prop({
     type: String,
+    trim: true,
+    default: null,
+  })
+  tournamentCode?: string | null;
+
+  @Prop({
+    type: String,
     enum: Object.values(TournamentStatus),
     default: TournamentStatus.UPCOMING,
     index: true,
   })
   status: TournamentStatus;
 
-  @Prop({ type: [String], default: ['Group A'] })
-  groups: string[];
+  @Prop({ type: [TournamentRoundSchema], default: [] })
+  rounds: TournamentRound[];
+
+  @Prop({ type: [TournamentGroupSchema], default: [] })
+  groups: TournamentGroup[];
+
+  @Prop({ type: Boolean, default: false })
+  pointsTablePublished: boolean;
+
+  @Prop({ type: [TournamentScorerSchema], default: [] })
+  scorers: TournamentScorer[];
+
+  @Prop({ type: [TournamentOfficialSchema], default: [] })
+  officials: TournamentOfficial[];
+
+  @Prop({ type: [TournamentAwardSchema], default: [] })
+  awards: TournamentAward[];
 
   @Prop({ type: TournamentPointsConfigSchema, default: () => ({}) })
   pointsConfig: TournamentPointsConfig;
@@ -248,3 +443,7 @@ export const TournamentSchema = SchemaFactory.createForClass(Tournament);
 
 TournamentSchema.index({ cityId: 1 }, { sparse: true });
 TournamentSchema.index({ location: '2dsphere' }, { sparse: true });
+TournamentSchema.index(
+  { tournamentCode: 1 },
+  { unique: true, sparse: true },
+);
